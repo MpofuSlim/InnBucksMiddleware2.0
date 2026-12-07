@@ -1190,6 +1190,14 @@ gh attestation verify oci://ghcr.io/mpofuslim/innbucks-middleware@<digest> \
   --repo MpofuSlim/InnBucksMiddleware2.0
 ```
 
+This finds nothing for an image built while the repository is private: GitHub
+does not store these attestations for a private repository owned by a user
+account, so the Release workflow skips the step. Such an image still carries
+the provenance and SBOM that buildx attached at push
+(`docker buildx imagetools inspect <image>@<digest> --format '{{ json .Provenance }}'`),
+and the check that it is the build you mean is the `sha-<commit>` tag itself,
+which the workflow only pushes from that commit after the tests and the scan.
+
 Rolling back is then re-pinning `IMAGE_TAG` to the previous `sha-` tag and
 `docker compose up -d` — no rebuild, and the exact bytes that were running
 before.
