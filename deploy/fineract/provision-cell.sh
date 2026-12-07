@@ -17,6 +17,12 @@
 #   6. create the two AppUsers the middleware rides     innbucks-mw-read / -write
 #   6a. remove Fineract's seeded demo super user (interopUser: ALL_FUNCTIONS,
 #       a seeded password nobody manages). Not configurable, runs every time
+#   6a2. staff password policy. ALWAYS: the script's own accounts (the two
+#       middleware AppUsers and the admin it signs in as) never expire and
+#       never lock, so no setting below can stop payments or lock the script
+#       out. FROM THE CELL FILE: lock after wrong passwords, password expiry,
+#       password history       STAFF_LOGIN_MAX_ATTEMPTS / STAFF_PASSWORD_MAX_AGE_DAYS
+#                              / STAFF_PASSWORD_HISTORY_COUNT
 #   6b. grant the BANK's operational roles — never the middleware's own two,
 #       which this script alone defines                   BANK_ROLE_GRANTS
 #   6c. make GL control accounts refuse manual journals   CONTROL_ACCOUNT_GLCODES
@@ -35,8 +41,8 @@
 #      ZERO-amount deposit that the core must refuse on permission, and the
 #      read-back reads the wallet instead.
 #
-# Steps 6b-6e are per-market POLICY and belong in a cell file, not in your
-# shell history:
+# Steps 6a2 (its three settings) and 6b-6e are per-market POLICY and belong in a
+# cell file, not in your shell history:
 #
 #     ( set -a; source deploy/cells/cell.zw.env   # policy, committed
 #       source deploy/fineract/.env; set +a       # secrets, gitignored
@@ -183,6 +189,8 @@ POLICY_REFUSALS=()
 policy_refusal() { POLICY_REFUSALS+=("$1"); log "  !! $1"; }
 SEED_FAILURES=()
 seed_failure() { SEED_FAILURES+=("$1"); log "  !! $1"; }
+PASSWORD_POLICY_FAILURES=()
+password_policy_failure() { PASSWORD_POLICY_FAILURES+=("$1"); log "  !! $1"; }
 
 # api METHOD PATH [JSON_BODY] [USER PASS] — prints the response body; nonzero on >=400.
 api() {
@@ -351,6 +359,13 @@ else
   log "business date: feature=${BD_FLAG}, row current."
 fi
 
+# ROTATE_ADMIN_PASSWORD equal to the password that just signed in is a rotation
+# already done, not one to send: Fineract refuses a change to the current
+# password once the password-history setting is on (step 6a2), and that refusal
+# would end the run here.
+if [[ -n "${ROTATE_ADMIN_PASSWORD:-}" && "$ROTATION_DONE" == 0 && "$ROTATE_ADMIN_PASSWORD" == "$ADMIN_PASSWORD" ]]; then
+  ROTATION_DONE=1
+fi
 if [[ -n "${ROTATE_ADMIN_PASSWORD:-}" && "$ROTATION_DONE" == 0 ]]; then
   log "2/7 rotating '${ADMIN_USER}' password ..."
   ADMIN_ID=$(api GET "/v1/users" | jq -r --arg u "$ADMIN_USER" '.[] | select(.username==$u) | .id')
@@ -608,6 +623,173 @@ for uid in $SEEDED_IDS; do
     log "  removed user id ${uid}."
   fi
 done
+
+# 6a2. Staff password policy: lockout after wrong passwords, password expiry and
+# password history. Fineract ships all three OFF; a cell file switches them on.
+#
+# ORDER IS THE SAFETY ARGUMENT, as in 6e. (1) The script's own accounts are
+# exempted first, on every run, whatever the cell file says: lockout can be
+# triggered by anyone who can reach Fineract and knows a username, and expiry
+# refuses every call of an account until a person changes its password. On the
+# middleware's two AppUsers either one stops every payment; on the provisioning
+# admin lockout leaves nobody able to unlock anyone. (2) That exemption is read
+# back. (3) Only then is a setting switched on, and none is if (1) or (2)
+# failed. (4) The middleware's accounts are signed in at the end, to prove from
+# what Fineract enforces that they still work.
+#
+# The script never switches a setting OFF or lowers one: a key left out of the
+# cell file leaves the console's value alone. Weakening a control is a
+# deliberate act in the console, not a side effect of a re-run.
+log "6a2/7 staff password policy ..."
+ACCOUNTS_EXEMPT=1
+USERS_NOW=$(api GET "/v1/users")
+# A build before innbucks-cell-8 has no login-retry lockout: it refuses the
+# isLoginRetriesEnabled parameter outright, and there is nothing to exempt from.
+EXEMPT_BODY='{"passwordNeverExpires":true,"isLoginRetriesEnabled":false}'
+if [[ "$(config_state "$(api GET "/v1/configurations/name/max-login-retry-attempts" 2>/dev/null || true)")" == unknown ]]; then
+  log "  this build has no login-retry lockout (before innbucks-cell-8): exempting from expiry only."
+  EXEMPT_BODY='{"passwordNeverExpires":true}'
+fi
+while IFS= read -r account; do
+  [[ -n "$account" ]] || continue
+  account_id=$(user_id_by_name "$USERS_NOW" "$account")
+  if [[ -z "$account_id" ]]; then
+    password_policy_failure "user ${account} was not found, so it could not be exempted from password expiry and lockout"
+    ACCOUNTS_EXEMPT=0
+    continue
+  fi
+  # Both flags in one command. isLoginRetriesEnabled:false also clears a lock
+  # and the failed-attempt count (AppUser.updateLoginRetryLimitEnabled), which
+  # is the recovery if someone enabled it on one of these in the console.
+  if resp=$(api PUT "/v1/users/${account_id}" "$EXEMPT_BODY"); then
+    case "$(update_result "$resp")" in
+      parked)
+        password_policy_failure "user ${account}: maker-checker parked the update (UPDATE_USER is flagged), so it is NOT exempt from expiry and lockout. Approve it in the checker inbox and re-run"
+        ACCOUNTS_EXEMPT=0 ;;
+      changed)
+        log "  ${account}: now exempt (changed: $(jq -r '(.changes // {}) | keys | join(", ")' <<<"$resp"))" ;;
+      *)
+        log "  ${account}: already exempt from password expiry and lockout" ;;
+    esac
+  else
+    password_policy_failure "user ${account}: the update that exempts it from expiry and lockout was refused (API error above)"
+    ACCOUNTS_EXEMPT=0
+  fi
+done < <(script_accounts "$ADMIN_USER")
+
+# Read back what can be read. The user API returns passwordNeverExpires but not
+# isLoginRetriesEnabled, so for the lockout flag the update's own answer above
+# is the only evidence Fineract gives.
+if USERS_NOW=$(api GET "/v1/users"); then
+  while IFS= read -r account; do
+    [[ -n "$account" ]] || continue
+    if [[ "$(user_never_expires "$USERS_NOW" "$account")" != true ]]; then
+      password_policy_failure "user ${account} still does not read back as 'password never expires'"
+      ACCOUNTS_EXEMPT=0
+    fi
+  done < <(script_accounts "$ADMIN_USER")
+else
+  password_policy_failure "could not list users to confirm the exemptions"
+  ACCOUNTS_EXEMPT=0
+  USERS_NOW='[]'
+fi
+
+# The admin is exempt from lockout, so its password is its only defence.
+if (( ${#ADMIN_PASSWORD} < 16 )); then
+  log "  WARN: '${ADMIN_USER}' is exempt from lockout and its password is under 16 characters."
+  log "        Rotate it to a generated one: ROTATE_ADMIN_PASSWORD=\"\$(./provision-cell.sh --gen-password)\""
+fi
+
+# This setting is NOT managed here, and is a trap while it is on: Fineract then
+# marks every account an administrator creates or re-passwords as "must change
+# password", and refuses all its calls until it does. For a middleware AppUser
+# that is every payment. The sign-in check below catches it.
+if [[ "$(config_state "$(api GET "/v1/configurations/name/force-password-reset-on-first-login" 2>/dev/null || true)")" == true$'\t'* ]]; then
+  log "  WARN: force-password-reset-on-first-login is ON. Never create or re-password"
+  log "        innbucks-mw-read / -write as an administrator while it is: Fineract will"
+  log "        refuse every middleware call until that account changes its own password."
+fi
+
+LOCKOUT_APPLIED=0
+while IFS=$'\t' read -r policy_var config_name policy_min policy_max policy_meaning; do
+  [[ -n "$policy_var" ]] || continue
+  if ! wanted=$(parse_policy_number "${!policy_var-}" "$policy_min" "$policy_max"); then
+    policy_refusal "${policy_var}='${!policy_var-}' is not a whole number from ${policy_min} to ${policy_max} (${policy_meaning}): NOT applied. Fix the cell file; leave the key out to keep the console's value"
+    continue
+  fi
+  current=$(config_state "$(api GET "/v1/configurations/name/${config_name}" 2>/dev/null || true)")
+  if [[ "$wanted" == 0 ]]; then
+    log "  ${config_name}: ${policy_var} not set — left as the console has it (enabled/value: ${current/$'\t'//})"
+    continue
+  fi
+  if [[ "$current" == unknown ]]; then
+    password_policy_failure "${config_name} cannot be read on this build, so ${policy_var}=${wanted} was NOT applied (max-login-retry-attempts needs innbucks-cell-8 or later)"
+    continue
+  fi
+  if [[ "$ACCOUNTS_EXEMPT" != 1 ]]; then
+    password_policy_failure "${config_name} was NOT switched on (${policy_var}=${wanted}): the script's own accounts could not be exempted first (see above)"
+    continue
+  fi
+  if [[ "$current" == "true"$'\t'"${wanted}" ]]; then
+    log "  ${config_name}: already ${wanted} (${policy_meaning})"
+  elif api PUT "/v1/configurations/name/${config_name}" \
+         "$(jq -cn --argjson v "$wanted" '{enabled:true, value:$v}')" >/dev/null; then
+    # Read it back: a parked update also answers 200.
+    after=$(config_state "$(api GET "/v1/configurations/name/${config_name}" 2>/dev/null || true)")
+    if [[ "$after" == "true"$'\t'"${wanted}" ]]; then
+      log "  ${config_name}: set to ${wanted} (${policy_meaning}); was enabled/value ${current/$'\t'//}"
+    else
+      password_policy_failure "${config_name} reads back as ${after/$'\t'//} after being set to ${wanted}: the update did not apply (maker-checker on UPDATE_CONFIGURATION?)"
+      continue
+    fi
+  else
+    password_policy_failure "${config_name} could not be set to ${wanted} (API error above)"
+    continue
+  fi
+  if [[ "$policy_var" == STAFF_LOGIN_MAX_ATTEMPTS ]]; then LOCKOUT_APPLIED=1; fi
+done < <(staff_policy_settings)
+
+# Lockout is counted only for accounts that have login retries enabled, and a
+# new account starts with it off. So with the limit on, every account is swept
+# on each run, except the script's own, Fineract's 'system' user and the cell
+# file's STAFF_LOGIN_LOCKOUT_EXEMPT_USERS. Setting the flag where it is already
+# on changes nothing and does not unlock a locked account.
+if [[ "$LOCKOUT_APPLIED" == 1 ]]; then
+  LOCKOUT_EXEMPT=$(lockout_exempt_users "$ADMIN_USER" "${STAFF_LOGIN_LOCKOUT_EXEMPT_USERS:-}")
+  swept=0 newly=0
+  while IFS=$'\t' read -r staff_id staff_name; do
+    [[ -n "$staff_id" ]] || continue
+    if resp=$(api PUT "/v1/users/${staff_id}" '{"isLoginRetriesEnabled":true}'); then
+      case "$(update_result "$resp")" in
+        parked)  password_policy_failure "user ${staff_name}: maker-checker parked the update, so lockout is NOT on for this account" ;;
+        changed) swept=$((swept+1)); newly=$((newly+1)) ;;
+        *)       swept=$((swept+1)) ;;
+      esac
+    else
+      password_policy_failure "user ${staff_name}: lockout could not be switched on (API error above)"
+    fi
+  done < <(lockout_sweep_targets "$USERS_NOW" "$LOCKOUT_EXEMPT")
+  log "  lockout is on for ${swept} account(s), ${newly} of them new on this run. Exempt: $(paste -sd' ' - <<<"$LOCKOUT_EXEMPT")"
+  log "  A locked account answers 401 like a wrong password. To unlock one (runbook section 4):"
+  log "    PUT /v1/users/{id} {\"isLoginRetriesEnabled\":false}, then the same with true."
+else
+  log "  lockout: not switched on by this run — no account's login retries were changed."
+fi
+
+# Prove it from what Fineract enforces: sign in as each middleware AppUser. A
+# password Fineract wants renewed fails the run, because every payment is then
+# refused. A 401 only warns: with lockout just cleared it means the password
+# given to THIS run is wrong, and the middleware uses the one in its own .env.
+while IFS=$'\t' read -r mw_user mw_pass; do
+  signin=$(api_probe POST "/v1/authentication" \
+    "$(jq -n --arg u "$mw_user" --arg p "$mw_pass" '{username:$u, password:$p}')" "$mw_user" "$mw_pass")
+  case "$(classify_signin "${signin%% *}" "${signin#* }")" in
+    ok)      log "  ${mw_user}: signs in, password current" ;;
+    renew)   password_policy_failure "${mw_user}: Fineract demands a password change before any other call, so the middleware's calls as this user are ALL refused. Change its password as itself: POST /v1/users/{id}/pwd with its current credentials, then put the new value in the middleware's .env" ;;
+    refused) log "  WARN: ${mw_user}: Fineract refused the password given to this run (HTTP 401). If the middleware's own .env holds the same value, it cannot sign in either." ;;
+    *)       log "  WARN: ${mw_user}: sign-in could not be checked (HTTP ${signin%% *})." ;;
+  esac
+done < <(printf '%s\t%s\n' "$MW_READ_ROLE" "$MW_READ_PASSWORD" "$MW_WRITE_ROLE" "$MW_WRITE_PASSWORD")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 6b–6e: the BANK's operational policy, driven from deploy/cells/cell.<iso>.env.
@@ -977,7 +1159,7 @@ else
   log "7/7 skipping smoke (set RUN_SMOKE=1 to run it)."
 fi
 
-if ((${#LOCK_FAILURES[@]} + ${#POLICY_REFUSALS[@]} + ${#SEED_FAILURES[@]})); then
+if ((${#LOCK_FAILURES[@]} + ${#POLICY_REFUSALS[@]} + ${#SEED_FAILURES[@]} + ${#PASSWORD_POLICY_FAILURES[@]})); then
   REPORT=""
   if ((${#POLICY_REFUSALS[@]})); then
     REPORT+="the cell file asks for something this script refuses to apply:"$'\n'
@@ -986,6 +1168,10 @@ if ((${#LOCK_FAILURES[@]} + ${#POLICY_REFUSALS[@]} + ${#SEED_FAILURES[@]})); the
   if ((${#SEED_FAILURES[@]})); then
     REPORT+="Fineract's seeded demo super user is still active:"$'\n'
     REPORT+="$(printf '         - %s\n' "${SEED_FAILURES[@]}")"$'\n'
+  fi
+  if ((${#PASSWORD_POLICY_FAILURES[@]})); then
+    REPORT+="the staff password policy is NOT as asked (step 6a2):"$'\n'
+    REPORT+="$(printf '         - %s\n' "${PASSWORD_POLICY_FAILURES[@]}")"$'\n'
   fi
   if ((${#LOCK_FAILURES[@]})); then
     REPORT+="the customer-deposit lock is NOT as this box asked (MIDDLEWARE_CUSTOMER_DEPOSITS=${MW_DEPOSITS}):"$'\n'

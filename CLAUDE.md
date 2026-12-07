@@ -1218,10 +1218,35 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
    removes Fineract's seeded demo super user (`interopUser`, `ALL_FUNCTIONS`
    under a seeded password nobody manages; `SEEDED_DEMO_USERS` in
    `provision-lib.sh`) on every run, and a refused or parked delete fails the
-   run. `system` is left on purpose: no role, and Fineract runs jobs as it. Ordering inside 6e is the rest of
+   run. `system` is left on purpose: no role, and Fineract runs jobs as it.
+   **Step 6a2 (staff password policy) splits the same way.** Policy, from the
+   cell file: `STAFF_LOGIN_MAX_ATTEMPTS`, `STAFF_PASSWORD_MAX_AGE_DAYS`,
+   `STAFF_PASSWORD_HISTORY_COUNT` (bounded; a bad value is refused; a key left
+   out leaves the console's value, and the script never switches a control off).
+   Code, every run, before any of them is switched on: the two middleware
+   AppUsers and the provisioning admin are set to "password never expires" with
+   login retries off (`script_accounts`), read back, and nothing is switched on
+   if that did not land. Lockout needs no sign-in to trigger, so on those
+   accounts it is an outage anyone can cause; expiry refuses every call until a
+   person changes the password. The step ends by signing in as each AppUser,
+   and a password Fineract wants renewed fails the run. Three Fineract facts it
+   rests on, read from the fork: the user API never returns
+   `isLoginRetriesEnabled` or the lock state (so the update's own answer is the
+   only evidence, and a console cannot list locked accounts); the only unlock is
+   switching that flag off and on again; and
+   `force-password-reset-on-first-login` marks every account an administrator
+   creates or re-passwords as "must change password", a middleware AppUser
+   included, so the step does not manage it and warns while it is on. The step
+   is RUN by `provision-selftest.sh` against a stub Fineract kept in files,
+   because its safety is an order of writes no grep can see. Lockout and expiry
+   stay unset in `cell.zw.env` until the console handles a locked account and
+   an expired password (owner's direction 2026-12-07: the console integrates
+   in one pass at the end). Password history is on, and only works from
+   `innbucks-cell-10`: before it the reuse check compared two salted hashes and
+   never matched (fork PR #53). Ordering inside 6e is the rest of
    the safety argument: flag the bank's tasks → assert → only then flip the
    global switch. Parsing + set arithmetic are in `provision-lib.sh`, covered
-   by `provision-selftest.sh` (no cell, no network, 123 cases, run by CI on
+   by `provision-selftest.sh` (no cell, no network, 242 cases, run by CI on
    every push so its guards on the committed cell files gate a merge); the
    `_CHECKER`-sibling case there is why the check is `grep -xF` and never a
    substring match — every protected code has a `<CODE>_CHECKER` sibling whose
@@ -1426,6 +1451,8 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
      **Never set that flag on `innbucks-mw-read` / `innbucks-mw-write`**:
      wrong passwords sent with their usernames (through `/console/**`, or
      straight at Fineract) would lock the middleware out of the core.
+     `provision-cell.sh` step 6a2 switches it off on both, and on the admin,
+     on every run.
    - CORS exposes `Content-Disposition` (else cross-origin JS reads the
      statement filename as null).
    Contract pinned by `FineractOperatorGatewayContractTest` (incl.

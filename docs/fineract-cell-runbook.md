@@ -463,6 +463,98 @@ JOIN m_appuser_role ur ON ur.appuser_id = u.id JOIN m_role r ON r.id = ur.role_i
 WHERE upper(r.name) = 'SUPER USER' AND NOT u.is_deleted ORDER BY 1;"
 ```
 
+### Staff password policy (step 6a2)
+
+Fineract can lock an account after repeated wrong passwords, expire passwords
+and refuse the reuse of recent ones. All three are off on a new tenant. Step
+6a2 switches them on from the cell file and, on every run, protects the
+accounts that must never be caught by them.
+
+**Always, whatever the cell file says.** The script's own three accounts
+(`innbucks-mw-read`, `innbucks-mw-write` and the admin it signs in as) are set
+to "password never expires" with login retries off, and that is read back
+before anything is switched on. If it did not land (the account is missing, the
+update was refused, or maker-checker parked it), no setting is switched on and
+the run fails at the end.
+
+- A locked or expired middleware account stops every payment. Lockout needs no
+  sign-in to trigger: anyone who can reach Fineract and knows the username
+  locks the account by sending wrong passwords.
+- A locked admin leaves nobody able to unlock anyone.
+- The admin is therefore protected by its password alone. Keep it generated
+  (`ROTATE_ADMIN_PASSWORD="$(./provision-cell.sh --gen-password)"`); the step
+  warns when the one it was given is under 16 characters. Rotating it is a
+  procedure, not something Fineract forces.
+- Switching login retries off also clears a lock. If someone enabled lockout
+  on a middleware account in the console and it locked, re-running the script
+  is the fix.
+
+**From the cell file** (`deploy/cells/cell.<iso>.env`). A key left out, or 0,
+leaves that control as the console has it. The script never switches one off
+or lowers it.
+
+| Key | Range | Fineract configuration |
+|---|---|---|
+| `STAFF_LOGIN_MAX_ATTEMPTS` | 3 to 10 | `max-login-retry-attempts` |
+| `STAFF_PASSWORD_MAX_AGE_DAYS` | 30 to 365 | `force-password-reset-days` |
+| `STAFF_PASSWORD_HISTORY_COUNT` | 1 to 24 | `password-reuse-check-history-count` |
+
+- **A value outside its range is refused** and fails the run; the other
+  settings still apply.
+- **Each setting is read back** after it is written, because an update that
+  maker-checker parks also answers 200.
+- **Lockout is counted only for accounts with login retries enabled**, and a
+  new account starts with it off. With the limit set, every run switches it on
+  for every account except the script's own, `system` and the usernames in
+  `STAFF_LOGIN_LOCKOUT_EXEMPT_USERS`. An account created between runs is not
+  covered until the next run, unless the console sends
+  `isLoginRetriesEnabled: true` when it creates the user.
+- **Password history only works from `innbucks-cell-10`.** Before it, the
+  check compared two salted hashes and never matched.
+
+**Before lockout or expiry is switched on, the console must handle them.**
+
+- A locked account answers 401, exactly like a wrong password, and stays
+  locked until an administrator unlocks it. The user API does not say which
+  accounts are locked.
+- A tab that keeps calling with an old password counts as wrong passwords and
+  locks its own account. The console must stop at the first 401.
+- An expired password makes every call answer 400 with
+  `error.msg.password.outdated` until the user changes it through
+  `POST /v1/users/{id}/pwd`. Signing in through `POST /v1/authentication`
+  answers 403 with `shouldRenewPassword: true`.
+
+**Unlocking an account.** There is no unlock command: switching the account's
+login retries off clears the lock and the failed-attempt count, and switching
+them back on restores the protection. As an administrator:
+
+```sh
+api() { curl -sS $CURL_OPTS -u "mifos:$ADMIN_PASSWORD" -H 'Fineract-Platform-TenantId: default' \
+          -H 'Content-Type: application/json' "$@"; }
+api https://localhost:8443/fineract-provider/api/v1/users | jq -r '.[] | "\(.id)\t\(.username)"'
+api -X PUT -d '{"isLoginRetriesEnabled":false}' https://localhost:8443/fineract-provider/api/v1/users/<id>
+api -X PUT -d '{"isLoginRetriesEnabled":true}'  https://localhost:8443/fineract-provider/api/v1/users/<id>
+```
+
+**Not managed here: `force-password-reset-on-first-login`. Leave it off.**
+While it is on, Fineract marks every account an administrator creates or
+re-passwords as "must change password" and refuses all its calls until it
+does. That includes a middleware AppUser that is re-created, or re-passworded
+in the console: every payment is then refused. The step warns while the setting
+is on.
+
+**The last thing the step does** is sign in as each middleware AppUser with
+the password given to the run.
+
+- `signs in, password current`: the account works.
+- A password Fineract wants renewed **fails the run**: every middleware call as
+  that user is being refused. Change the password as that user
+  (`POST /v1/users/{id}/pwd` with its current credentials), then put the new
+  value in the middleware's `.env` and recreate the middleware. Re-apply the
+  bcrypt cost afterwards ("AppUser bcrypt cost", below).
+- A 401 only warns: the password given to this run is wrong. If the
+  middleware's own `.env` holds the same value, it cannot sign in either.
+
 ### Lost the AppUser passwords (break-glass)
 
 Fineract has no way to read a password back, and `provision-cell.sh`
@@ -1263,7 +1355,10 @@ is set — login before that is supposed to fail.
 - The middleware rides two least-privilege AppUsers; the admin account is
   break-glass only. Neither AppUser ever has `isLoginRetriesEnabled` on: with
   Fineract's login lockout switched on globally, wrong passwords sent with
-  their usernames would lock the middleware out of the core.
+  their usernames would lock the middleware out of the core. Nor does either
+  password ever expire. `provision-cell.sh` step 6a2 asserts both on every run,
+  for the two AppUsers and the admin, before it switches any password setting
+  on (section 4, "Staff password policy").
 - The write AppUser holds `DEPOSIT_SAVINGSACCOUNT` only on a box provisioned
   with `MIDDLEWARE_CUSTOMER_DEPOSITS=1` (staging). Production never sets it,
   and `provision-cell.sh` step 6f must print `LOCKED` there. A cell provisioned
