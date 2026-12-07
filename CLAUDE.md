@@ -570,6 +570,19 @@ Build: `./mvnw verify` at the root. Run locally:
   fully-attested image that was never tested. Deploys PULL a pinned
   `sha-<commit>`; building on the box yields an unscanned, unattested image
   and is a debugging tool, not a deploy.
+  **Called-out exception (the repo was found PRIVATE on 2026-12-07):** the
+  `Attest build provenance` step is gated on
+  `github.event.repository.private == false`. GitHub does not store
+  build-provenance attestations for a private repository owned by a user
+  account; the step failed `Feature not available for user-owned private
+  repositories` as the LAST step, after the scan and the push, so the run on
+  `c13cbb2` was red with its image already in GHCR. Only the GitHub-native
+  attestation is lost: images still carry buildx SLSA provenance
+  (`provenance: mode=max`) and an SBOM, and Trivy still gates the push.
+  `gh attestation verify` finds nothing for an image built while the repo is
+  private. The step runs again by itself if the repo goes public or moves to
+  an organisation. **A red Release run does not by itself mean the image is
+  missing:** read which step failed before calling a deploy blocked.
 
 ## Caching policy — names only, never money
 
@@ -798,9 +811,11 @@ reason to copy the rule rather than fork it.
 
 ## Environments (EC2, af-south-1)
 
-Three boxes, deployed to over SSH by the operator. **This repo is PUBLIC —
-never commit hostnames/IPs, key filenames, or anything else that targets
-these machines.** Connection details live in the operator's local
+Three boxes, deployed to over SSH by the operator. **Treat this repo as
+PUBLIC — never commit hostnames/IPs, key filenames, or anything else that
+targets these machines.** It was public for most of its life (so its history
+has been readable by anyone) and was found private on 2026-12-07; the rule
+does not depend on which it is today. Connection details live in the operator's local
 `~/.ssh/config` under these Host aliases; ask the operator to run commands
 there, or reference the aliases when writing runbook snippets:
 
@@ -1075,7 +1090,8 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
    artifact is ever attested from a red commit), build with `load: true,
    push: false` so Trivy scans the exact bytes CRITICAL/HIGH before they can
    leave the runner, then push with `provenance: mode=max` + `sbom: true` +
-   a GitHub-native signed build-provenance attestation. Tags `:latest` (main
+   a GitHub-native signed build-provenance attestation (skipped while the repo
+   is private — Security invariants, "Release pipeline"). Tags `:latest` (main
    only), `:sha-<full-commit>`, and `v*` tags. `.trivyignore` is a governed
    waiver list (owner + per-CVE reasoning + review date); the Dockerfile
    runtime stage does a blanket `apk --no-cache upgrade` inside the pinned
@@ -1202,7 +1218,7 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
 
    **Cell POLICY is data; cell SAFETY is code.** Per-market policy — bank role
    grants, the maker-checker task list, control-account glCodes — lives in
-   `deploy/cells/cell.<iso>.env`: committed, NON-SECRET (this repo is public),
+   `deploy/cells/cell.<iso>.env`: committed, NON-SECRET (treat this repo as public),
    reviewable as a diff, sourced before `provision-cell.sh`, applied by its
    steps 6b–6e additively and idempotently. Deliberately NOT configurable is
    **6e's assertion that the middleware's own permission codes are never
@@ -1677,8 +1693,9 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
      customers nobody named.
    - **Second approver and visibility, stated honestly:** a PR review is the
      second approver on a value change only once `main` requires a review from
-     someone other than the author — it does not today. The repo is public, so
-     merged values are public (they are shown to customers anyway).
+     someone other than the author — it does not today. The repo has been
+     public and may be again, so treat merged values as public (they are shown
+     to customers anyway).
    - **No reversal give-back.** COMPLETED rows are terminal and the middleware
      never learns of a core-side undo: a withdrawal can be undone in Fineract
      (UNDOTRANSACTION), and a whole transfer only through
