@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Regression cover for provision-lib.sh — the parsing and set arithmetic behind
-# provision-cell.sh's steps 6b and 6e, and the customer-deposit lock (5, 6b, 6e,
-# 6f, 7) — plus a few STRUCTURAL checks on provision-cell.sh itself, where the
-# lock depends on which list the script passes where, and in what order.
+# provision-cell.sh's steps 6b and 6e, the customer-deposit lock (5, 6b, 6e,
+# 6f, 7) and the staff password policy (6a2) — plus a few STRUCTURAL checks on
+# provision-cell.sh itself, where the lock depends on which list the script
+# passes where, and in what order. Step 6a2 is also RUN, against a stub Fineract
+# held in files, because its safety is an order of writes that no grep can see.
 #
 # Needs no cell, no Docker and no network. Run it after touching provision-lib.sh
 # or the policy format in deploy/cells/cell.*.env:
@@ -370,6 +372,107 @@ is "an empty listing" "$(seeded_demo_user_ids '[]')" ""
 is "no match succeeds under -e" "$( set -e; seeded_demo_user_ids '[]'; echo rc=$? )" "rc=0"
 is "unreadable listing succeeds under -e" "$( set -e; seeded_demo_user_ids 'not json'; echo rc=$? )" "rc=0"
 
+printf 'staff password policy: settings and values (step 6a2)\n'
+is "three settings, each with its Fineract configuration" \
+   "$(staff_policy_settings | cut -f1,2 | tr '\t' '=' | paste -sd' ' -)" \
+   "STAFF_LOGIN_MAX_ATTEMPTS=max-login-retry-attempts STAFF_PASSWORD_MAX_AGE_DAYS=force-password-reset-days STAFF_PASSWORD_HISTORY_COUNT=password-reuse-check-history-count"
+is "every setting line has five fields" \
+   "$(staff_policy_settings | awk -F'\t' 'NF != 5' | wc -l | tr -d ' ')" "0"
+# force-password-reset-on-first-login is deliberately NOT a setting: while it is
+# on, Fineract marks every account an administrator creates or re-passwords as
+# "must change password" and refuses its calls, the middleware's included.
+is "first-login reset is not managed" \
+   "$(staff_policy_settings | grep -c 'first-login')" "0"
+policy_value() { parse_policy_number "$@" || printf 'REFUSED'; }
+is "unset is left alone"            "$(policy_value '' 3 10)"    "0"
+is "0 is left alone"                "$(policy_value 0 3 10)"     "0"
+is "a value in range"               "$(policy_value 5 3 10)"     "5"
+is "the lower bound"                "$(policy_value 3 3 10)"     "3"
+is "the upper bound"                "$(policy_value 10 3 10)"    "10"
+is "below the range is refused"     "$(policy_value 2 3 10)"     "REFUSED"
+is "above the range is refused"     "$(policy_value 900 3 10)"   "REFUSED"
+is "a word is refused"              "$(policy_value five 3 10)"  "REFUSED"
+is "a leading zero is refused"      "$(policy_value 05 3 10)"    "REFUSED"
+is "a trailing space is refused"    "$(policy_value '5 ' 3 10)"  "REFUSED"
+is "a negative is refused"          "$(policy_value -5 3 10)"    "REFUSED"
+is "a decimal is refused"           "$(policy_value 5.0 3 10)"   "REFUSED"
+is "true is not a number"           "$(policy_value true 3 10)"  "REFUSED"
+# Under the script's set -e a refused value must reach the caller's own
+# handling, never end the run inside the helper.
+is "a refusal is a status, not an exit" \
+   "$( set -e; if v=$(parse_policy_number 900 3 10); then echo "got $v"; else echo refused; fi )" "refused"
+# THE committed-file half: a value the script would refuse fails the change
+# that adds it, not the next provisioning run.
+BAD_POLICY_VALUES=""
+for f in ../cells/*.env; do
+  while IFS=$'\t' read -r var _ min max _; do
+    if ! value=$( set +u; set -a; . "$f" >/dev/null 2>&1 || exit 97; printf '%s' "${!var-}" ); then
+      BAD_POLICY_VALUES+="${f##*/}:unreadable "; continue
+    fi
+    parse_policy_number "$value" "$min" "$max" >/dev/null || BAD_POLICY_VALUES+="${f##*/}:${var}=${value} "
+  done < <(staff_policy_settings)
+done
+is "no committed cell file carries a password setting the script would refuse" "$BAD_POLICY_VALUES" ""
+
+printf 'staff password policy: whose accounts (step 6a2)\n'
+is "the script's own accounts" \
+   "$(script_accounts mifos | paste -sd' ' -)" "innbucks-mw-read innbucks-mw-write mifos"
+is "another admin name follows ADMIN_USER" \
+   "$(script_accounts ops-admin | paste -sd' ' -)" "innbucks-mw-read innbucks-mw-write ops-admin"
+is "no admin name still lists the middleware's two" \
+   "$(script_accounts | paste -sd' ' -)" "innbucks-mw-read innbucks-mw-write"
+EXEMPT=$(lockout_exempt_users mifos 'imari-svc| reports ')
+is "lockout skips the script's accounts, system and the cell file's list" \
+   "$(paste -sd' ' - <<<"$EXEMPT")" "innbucks-mw-read innbucks-mw-write mifos system imari-svc reports"
+exempt_verdict() { is_exempt_user "$1" "$EXEMPT" && printf 'exempt' || printf 'swept'; }
+is "the write AppUser is exempt"        "$(exempt_verdict innbucks-mw-write)"  "exempt"
+is "the read AppUser is exempt"         "$(exempt_verdict innbucks-mw-read)"   "exempt"
+is "the admin is exempt"                "$(exempt_verdict mifos)"              "exempt"
+is "case does not get one swept"        "$(exempt_verdict Innbucks-MW-Write)"  "exempt"
+is "a staff account is swept"           "$(exempt_verdict Daniel)"             "swept"
+is "a longer name is another account"   "$(exempt_verdict innbucks-mw-writer)" "swept"
+is "a prefix is another account"        "$(exempt_verdict innbucks-mw)"        "swept"
+is "an empty name is not exempt"        "$(exempt_verdict '')"                 "swept"
+STAFF_USERS='[{"id":1,"username":"mifos","passwordNeverExpires":true},{"id":2,"username":"system"},{"id":8,"username":"innbucks-mw-read","passwordNeverExpires":true},{"id":9,"username":"innbucks-mw-write","passwordNeverExpires":false},{"id":20,"username":"Daniel"},{"id":21,"username":"Juliet Moyo"},{"id":30,"username":"imari-svc"}]'
+is "the sweep is every account but the exempt ones" \
+   "$(lockout_sweep_targets "$STAFF_USERS" "$EXEMPT" | tr '\t' '=' | paste -sd' ' -)" "20=Daniel 21=Juliet Moyo"
+is "an empty listing sweeps nobody"   "$(lockout_sweep_targets '[]' "$EXEMPT")" ""
+is "an unreadable listing sweeps nobody, and succeeds under -e" \
+   "$( set -e; lockout_sweep_targets 'not json' "$EXEMPT"; echo rc=$? )" "rc=0"
+is "a user's id by exact name"        "$(user_id_by_name "$STAFF_USERS" innbucks-mw-write)" "9"
+is "no id for a near miss"            "$(user_id_by_name "$STAFF_USERS" innbucks-mw)" ""
+is "no id from an unreadable listing" "$( set -e; user_id_by_name 'not json' mifos; echo rc=$? )" "rc=0"
+is "never-expires reads true"         "$(user_never_expires "$STAFF_USERS" innbucks-mw-read)" "true"
+is "never-expires reads false"        "$(user_never_expires "$STAFF_USERS" innbucks-mw-write)" "false"
+is "a missing flag is false"          "$(user_never_expires "$STAFF_USERS" Daniel)" "false"
+is "a missing user is false"          "$(user_never_expires "$STAFF_USERS" nobody)" "false"
+is "an unreadable listing is false"   "$(user_never_expires 'not json' mifos)" "false"
+
+printf 'staff password policy: reading Fineract'"'"'s answers (step 6a2)\n'
+is "a parked command changed nothing" \
+   "$(update_result '{"commandId":7,"rollbackTransaction":true}')" "parked"
+is "an applied change"   "$(update_result '{"officeId":1,"resourceId":9,"changes":{"isLoginRetriesEnabled":false}}')" "changed"
+is "already as asked"    "$(update_result '{"officeId":1,"resourceId":9,"changes":{}}')" "unchanged"
+is "no changes key is already as asked" "$(update_result '{"officeId":1,"resourceId":9}')" "unchanged"
+is "an empty answer is treated as parked" "$(update_result '')" "parked"
+is "an unreadable answer is treated as parked" "$(update_result 'oops')" "parked"
+is "a setting that is on"   "$(config_state '{"name":"x","enabled":true,"value":5}')"  "$(printf 'true\t5')"
+is "a setting that is off"  "$(config_state '{"name":"x","enabled":false,"value":0}')" "$(printf 'false\t0')"
+is "no value reads as 0"    "$(config_state '{"name":"x","enabled":true}')"            "$(printf 'true\t0')"
+is "an error body is unknown" "$(config_state '{"developerMessage":"not found"}')" "unknown"
+is "nothing is unknown"       "$(config_state '')" "unknown"
+is "sign-in ok"               "$(classify_signin 200 '{"username":"u","authenticated":true}')" "ok"
+is "a 200 that is not authenticated is unproven" "$(classify_signin 200 '{}')" "unproven"
+is "a password that must be renewed (the sign-in endpoint's 403)" \
+   "$(classify_signin 403 '{"username":"u","authenticated":true,"shouldRenewPassword":true}')" "renew"
+is "a password that must be renewed (any other call's error)" \
+   "$(classify_signin 400 '{"errors":[{"userMessageGlobalisationCode":"error.msg.password.outdated"}]}')" "renew"
+is "a 403 for another reason is unproven" \
+   "$(classify_signin 403 '{"errors":[{"userMessageGlobalisationCode":"error.msg.not.authorized"}]}')" "unproven"
+is "a wrong password or a locked account" "$(classify_signin 401 '{}')" "refused"
+is "no answer is unproven"                "$(classify_signin 000 '')" "unproven"
+is "a server error is unproven"           "$(classify_signin 500 'boom')" "unproven"
+
 # ─── provision-cell.sh wiring ────────────────────────────────────────────────
 # The lib cases above prove the sets are right. These prove the script USES
 # them, where a refactor that passed WRITE_PERMS to the write role, or rebuilt
@@ -396,8 +499,8 @@ is "6b refuses the middleware's roles" \
    "$(count_lines 'if is_middleware_role "$role_name"; then')" "1"
 is "6a deletes what seeded_demo_user_ids finds" \
    "$(count_lines 'SEEDED_IDS=$(seeded_demo_user_ids "$(api GET "/v1/users")")')" "1"
-is "a 6a failure fails the run" \
-   "$(count_lines 'if ((${#LOCK_FAILURES[@]} + ${#POLICY_REFUSALS[@]} + ${#SEED_FAILURES[@]})); then')" "1"
+is "a 6a, 6a2, 6b or lock failure fails the run" \
+   "$(count_lines 'if ((${#LOCK_FAILURES[@]} + ${#POLICY_REFUSALS[@]} + ${#SEED_FAILURES[@]} + ${#PASSWORD_POLICY_FAILURES[@]})); then')" "1"
 # THE ordering. 6f must read the state the run leaves behind, so no role or
 # user write may come after it (it once ran before 6b, and 6b granted the
 # deposit permission back after 6f had printed LOCKED). The smoke comes after
@@ -410,6 +513,235 @@ is "6f comes after every role and user write" \
    "$( (( ${VERIFY_AT:-0} > ${LAST_ROLE_WRITE_AT:-999999} )) && echo after || echo before)" "after"
 is "6f comes before the smoke" \
    "$( (( ${VERIFY_AT:-999999} < ${SMOKE_AT:-0} )) && echo before || echo after)" "before"
+
+# Step 6a2's own wiring: where its lists come from, and that it sits after the
+# accounts exist (step 6) and, like every user write, before 6f.
+is "6a2 exists, once" "$(count_lines 'log "6a2/7 staff password policy ..."')" "1"
+is "the exemptions and their read-back both walk script_accounts" \
+   "$(count_lines 'done < <(script_accounts "$ADMIN_USER")')" "2"
+is "the settings come from staff_policy_settings" \
+   "$(count_lines 'done < <(staff_policy_settings)')" "1"
+is "the sweep skips what lockout_exempt_users lists" \
+   "$(count_lines 'done < <(lockout_sweep_targets "$USERS_NOW" "$LOCKOUT_EXEMPT")')" "1"
+POLICY_AT=$(grep -nF 'log "6a2/7 staff password policy ..."' "$CELL" | cut -d: -f1)
+USERS_MADE_AT=$(grep -nF 'ensure_user "$MW_WRITE_ROLE" "$MW_WRITE_PASSWORD" "$WRITE_ROLE_ID"' "$CELL" | cut -d: -f1)
+is "6a2 comes after the middleware's accounts are created" \
+   "$( (( ${POLICY_AT:-0} > ${USERS_MADE_AT:-999999} )) && echo after || echo before)" "after"
+is "6a2 comes before 6f" \
+   "$( (( ${POLICY_AT:-999999} < ${VERIFY_AT:-0} )) && echo before || echo after)" "before"
+
+# ─── Step 6a2, run ───────────────────────────────────────────────────────────
+# The step's safety is an ORDER (exempt the script's own accounts, read that
+# back, only then switch a setting on) and a set of refusals. A grep cannot see
+# either, so the step's own text is taken out of provision-cell.sh and run,
+# under the script's shell options, against a stub Fineract kept in files.
+#
+# run_6a2 [NAME=VALUE ...] prints the step's log lines, 'FAILURE ...' /
+# 'REFUSAL ...' for what would fail the run, one 'WRITE ...' per write in the
+# order sent, then 'COMPLETED' when the step ran to its end. NAME=VALUE sets a
+# cell-file key (STAFF_...) or a stub switch:
+#   PARK_USERS=1      user updates answer like a maker-checker-parked command
+#   REFUSE_USERS=1    user updates are refused (HTTP 4xx)
+#   PARK_CONFIG=1     configuration updates answer 200 and change nothing
+#   NO_LOCKOUT=1      the build has no max-login-retry-attempts setting
+#   DROP_USER=name    that account is missing from the user listing
+#   LOCKOUT_NOW=n     max-login-retry-attempts is already on at n
+#   FIRST_LOGIN_ON=1  force-password-reset-on-first-login is on
+#   SIGNIN_READ / SIGNIN_WRITE   '<status> <body>' for that AppUser's sign-in
+printf 'step 6a2, run against a stub Fineract\n'
+STEP_6A2=$(awk '/^# 6a2\. Staff password policy/{on=1} on && /^# 6b/{exit} on' "$CELL")
+is "the step's text was found in provision-cell.sh" \
+   "$(grep -cF 'log "6a2/7 staff password policy ..."' <<<"$STEP_6A2")" "1"
+
+run_6a2() (
+  set -euo pipefail
+  unset STAFF_LOGIN_MAX_ATTEMPTS STAFF_PASSWORD_MAX_AGE_DAYS STAFF_PASSWORD_HISTORY_COUNT STAFF_LOGIN_LOCKOUT_EXEMPT_USERS
+  PARK_USERS=0 REFUSE_USERS=0 PARK_CONFIG=0 NO_LOCKOUT=0 DROP_USER='' LOCKOUT_NOW='' FIRST_LOGIN_ON=0
+  SIGNIN_READ='200 {"authenticated":true}' SIGNIN_WRITE='200 {"authenticated":true}'
+  for kv in "$@"; do declare "$kv"; done
+  d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+  # mw-write starts WITHOUT "never expires" and WITH login retries on (id 9 in
+  # the retries file): the state a console edit could leave it in.
+  cat >"$d/users.json" <<'JSON'
+[{"id":1,"username":"mifos","passwordNeverExpires":false},
+ {"id":2,"username":"system","passwordNeverExpires":false},
+ {"id":8,"username":"innbucks-mw-read","passwordNeverExpires":true},
+ {"id":9,"username":"innbucks-mw-write","passwordNeverExpires":false},
+ {"id":20,"username":"Daniel","passwordNeverExpires":false},
+ {"id":21,"username":"Juliet","passwordNeverExpires":false},
+ {"id":30,"username":"imari-svc","passwordNeverExpires":false}]
+JSON
+  printf '9\n21\n' >"$d/retries"; : >"$d/writes"
+  printf 'false\t5\n' >"$d/cfg.max-login-retry-attempts"
+  printf 'false\t0\n' >"$d/cfg.force-password-reset-days"
+  printf 'false\t3\n' >"$d/cfg.password-reuse-check-history-count"
+  printf 'false\t0\n' >"$d/cfg.force-password-reset-on-first-login"
+  if [[ "$NO_LOCKOUT" == 1 ]]; then rm "$d/cfg.max-login-retry-attempts"; fi
+  if [[ -n "$LOCKOUT_NOW" ]]; then printf 'true\t%s\n' "$LOCKOUT_NOW" >"$d/cfg.max-login-retry-attempts"; fi
+  if [[ "$FIRST_LOGIN_ON" == 1 ]]; then printf 'true\t0\n' >"$d/cfg.force-password-reset-on-first-login"; fi
+
+  log() { printf '%s\n' "$*"; }
+  password_policy_failure() { printf 'FAILURE %s\n' "$1"; }
+  policy_refusal() { printf 'REFUSAL %s\n' "$1"; }
+  api() {
+    local method="$1" path="$2" body="${3:-}" id name changes cur want en val
+    case "$method $path" in
+      "GET /v1/users")
+        jq --arg u "$DROP_USER" 'map(select(.username != $u))' "$d/users.json" ;;
+      "PUT /v1/users/"*)
+        id="${path##*/}"
+        printf 'WRITE user %s %s\n' "$id" "$body" >>"$d/writes"
+        if [[ "$REFUSE_USERS" == 1 ]]; then return 1; fi
+        if [[ "$PARK_USERS" == 1 ]]; then printf '{"commandId":7,"rollbackTransaction":true}'; return 0; fi
+        changes='{}'
+        if jq -e 'has("passwordNeverExpires")' <<<"$body" >/dev/null; then
+          want=$(jq -r '.passwordNeverExpires' <<<"$body")
+          cur=$(jq -r --argjson i "$id" '.[] | select(.id == $i) | .passwordNeverExpires' "$d/users.json")
+          if [[ "$cur" != "$want" ]]; then
+            changes=$(jq -c --argjson w "$want" '. + {passwordNeverExpires: $w}' <<<"$changes")
+            jq --argjson i "$id" --argjson w "$want" 'map(if .id == $i then .passwordNeverExpires = $w else . end)' \
+              "$d/users.json" >"$d/users.tmp"
+            mv "$d/users.tmp" "$d/users.json"
+          fi
+        fi
+        if jq -e 'has("isLoginRetriesEnabled")' <<<"$body" >/dev/null; then
+          if [[ "$NO_LOCKOUT" == 1 ]]; then return 1; fi   # an old build refuses the parameter
+          want=$(jq -r '.isLoginRetriesEnabled' <<<"$body")
+          if grep -qxF -- "$id" "$d/retries"; then cur=true; else cur=false; fi
+          if [[ "$cur" != "$want" ]]; then
+            changes=$(jq -c --argjson w "$want" '. + {isLoginRetriesEnabled: $w}' <<<"$changes")
+            if [[ "$want" == true ]]; then
+              printf '%s\n' "$id" >>"$d/retries"
+            else
+              { grep -vxF -- "$id" "$d/retries" || true; } >"$d/retries.tmp"
+              mv "$d/retries.tmp" "$d/retries"
+            fi
+          fi
+        fi
+        printf '{"officeId":1,"resourceId":%s,"changes":%s}' "$id" "$changes" ;;
+      "GET /v1/configurations/name/"*)
+        name="${path##*/}"
+        if [[ ! -f "$d/cfg.$name" ]]; then return 1; fi
+        IFS=$'\t' read -r en val <"$d/cfg.$name"
+        printf '{"name":"%s","enabled":%s,"value":%s}' "$name" "$en" "$val" ;;
+      "PUT /v1/configurations/name/"*)
+        name="${path##*/}"
+        printf 'WRITE config %s %s\n' "$name" "$body" >>"$d/writes"
+        if [[ "$PARK_CONFIG" == 1 ]]; then printf '{"commandId":8,"rollbackTransaction":true}'; return 0; fi
+        printf '%s\t%s\n' "$(jq -r '.enabled' <<<"$body")" "$(jq -r '.value' <<<"$body")" >"$d/cfg.$name"
+        printf '{"resourceId":1,"changes":{"enabled":true}}' ;;
+      *)
+        printf 'WRITE UNEXPECTED %s %s\n' "$method" "$path" >>"$d/writes"; return 1 ;;
+    esac
+  }
+  api_probe() {   # METHOD PATH BODY USER PASS
+    printf 'WRITE signin %s\n' "$4" >>"$d/writes"
+    if [[ "$4" == "$MW_READ_ROLE" ]]; then printf '%s' "$SIGNIN_READ"; else printf '%s' "$SIGNIN_WRITE"; fi
+  }
+  ADMIN_USER=mifos ADMIN_PASSWORD='a-generated-20-chars' MW_READ_PASSWORD=read-secret MW_WRITE_PASSWORD=write-secret
+  eval "$STEP_6A2"
+  cat "$d/writes"
+  printf 'RETRIES_ON %s\n' "$(sort -n "$d/retries" | paste -sd' ' -)"
+  printf 'COMPLETED\n'
+)
+writes()     { grep '^WRITE ' <<<"$1" | grep -v '^WRITE signin' || true; }
+count_of()   { grep -c -- "$2" <<<"$1" || true; }
+first_line() { grep -n -- "$2" <<<"$1" | head -1 | cut -d: -f1; }
+last_line()  { grep -n -- "$2" <<<"$1" | tail -1 | cut -d: -f1; }
+
+# Nothing in the cell file: the exemptions still happen, and nothing else does.
+OUT=$(run_6a2 2>&1)
+is "no keys: runs to the end"               "$(count_of "$OUT" '^COMPLETED$')" "1"
+is "no keys: nothing fails or is refused"   "$(count_of "$OUT" '^\(FAILURE\|REFUSAL\) ')" "0"
+is "no keys: the three accounts are exempted, in one update each" \
+   "$(writes "$OUT")" \
+   "$(printf 'WRITE user 8 {"passwordNeverExpires":true,"isLoginRetriesEnabled":false}\nWRITE user 9 {"passwordNeverExpires":true,"isLoginRetriesEnabled":false}\nWRITE user 1 {"passwordNeverExpires":true,"isLoginRetriesEnabled":false}')"
+is "no keys: no setting is written"         "$(count_of "$OUT" '^WRITE config ')" "0"
+is "no keys: lockout is cleared off the write AppUser, staff are untouched" \
+   "$(grep '^RETRIES_ON' <<<"$OUT")" "RETRIES_ON 21"
+is "no keys: both AppUsers are signed in at the end" "$(count_of "$OUT" '^WRITE signin ')" "2"
+is "no keys: the sign-in check is the last thing the step does" \
+   "$(grep '^WRITE ' <<<"$OUT" | tail -2 | paste -sd' ' -)" "WRITE signin innbucks-mw-read WRITE signin innbucks-mw-write"
+
+# All three keys: exemptions first, then the settings, then the sweep.
+OUT=$(run_6a2 STAFF_LOGIN_MAX_ATTEMPTS=5 STAFF_PASSWORD_MAX_AGE_DAYS=90 STAFF_PASSWORD_HISTORY_COUNT=5 \
+              STAFF_LOGIN_LOCKOUT_EXEMPT_USERS=imari-svc 2>&1)
+is "all keys: runs to the end, nothing fails" \
+   "$(count_of "$OUT" '^COMPLETED$') $(count_of "$OUT" '^\(FAILURE\|REFUSAL\) ')" "1 0"
+is "all keys: the three settings are switched on with the file's values" \
+   "$(grep '^WRITE config ' <<<"$OUT" | paste -sd' ' -)" \
+   'WRITE config max-login-retry-attempts {"enabled":true,"value":5} WRITE config force-password-reset-days {"enabled":true,"value":90} WRITE config password-reuse-check-history-count {"enabled":true,"value":5}'
+W=$(writes "$OUT")
+is "all keys: every exemption is sent before the first setting" \
+   "$( (( $(last_line "$W" 'passwordNeverExpires') < $(first_line "$W" '^WRITE config ') )) && echo before || echo after)" "before"
+is "all keys: the sweep comes after the settings" \
+   "$( (( $(first_line "$W" '{\"isLoginRetriesEnabled\":true}') > $(last_line "$W" '^WRITE config ') )) && echo after || echo before)" "after"
+is "all keys: only staff are swept (not the AppUsers, admin, system or the file's exempt list)" \
+   "$(grep -F '{"isLoginRetriesEnabled":true}' <<<"$W" | paste -sd' ' -)" \
+   'WRITE user 20 {"isLoginRetriesEnabled":true} WRITE user 21 {"isLoginRetriesEnabled":true}'
+is "all keys: lockout ends up on for staff only" "$(grep '^RETRIES_ON' <<<"$OUT")" "RETRIES_ON 20 21"
+is "all keys: the log counts the accounts, and how many were new" \
+   "$(count_of "$OUT" 'lockout is on for 2 account(s), 1 of them new on this run')" "1"
+
+# A second run changes nothing: no setting is re-sent when it already reads so.
+OUT=$(run_6a2 STAFF_LOGIN_MAX_ATTEMPTS=5 LOCKOUT_NOW=5 2>&1)
+is "already set: the setting is not written again" "$(count_of "$OUT" '^WRITE config ')" "0"
+is "already set: the sweep still runs (new accounts start with lockout off)" \
+   "$(count_of "$OUT" '^WRITE user [0-9]* {\"isLoginRetriesEnabled\":true}$')" "3"
+
+# The script never weakens: a setting the console switched on stays as it is.
+OUT=$(run_6a2 LOCKOUT_NOW=3 2>&1)
+is "console's value: left alone when the key is absent" \
+   "$(count_of "$OUT" '^WRITE config ') $(count_of "$OUT" 'left as the console has it (enabled/value: true/3)')" "0 1"
+is "console's value: no account's lockout flag is switched on by this run" \
+   "$(count_of "$OUT" '{\"isLoginRetriesEnabled\":true}')" "0"
+
+# THE ORDER, when the exemption does not land: nothing is switched on.
+for scenario in PARK_USERS=1 REFUSE_USERS=1 DROP_USER=innbucks-mw-write; do
+  OUT=$(run_6a2 STAFF_LOGIN_MAX_ATTEMPTS=5 STAFF_PASSWORD_MAX_AGE_DAYS=90 "$scenario" 2>&1)
+  is "${scenario}: runs to the end"              "$(count_of "$OUT" '^COMPLETED$')" "1"
+  is "${scenario}: no setting is switched on"    "$(count_of "$OUT" '^WRITE config ')" "0"
+  is "${scenario}: no account is swept"          "$(count_of "$OUT" '{\"isLoginRetriesEnabled\":true}')" "0"
+  is "${scenario}: both settings are reported as NOT switched on" \
+     "$(count_of "$OUT" '^FAILURE .* was NOT switched on')" "2"
+done
+OUT=$(run_6a2 PARK_USERS=1 2>&1)
+is "a parked exemption fails the run even with no keys set" "$(count_of "$OUT" '^FAILURE .*maker-checker parked')" "3"
+
+# A value the script will not guess at: refused, and the others still apply.
+OUT=$(run_6a2 STAFF_LOGIN_MAX_ATTEMPTS=900 STAFF_PASSWORD_HISTORY_COUNT=5 2>&1)
+is "bad value: refused by name"            "$(count_of "$OUT" "^REFUSAL STAFF_LOGIN_MAX_ATTEMPTS='900' is not a whole number from 3 to 10")" "1"
+is "bad value: that setting is not written, the valid one is" \
+   "$(grep '^WRITE config ' <<<"$OUT")" 'WRITE config password-reuse-check-history-count {"enabled":true,"value":5}'
+is "bad value: no sweep without a lockout limit" "$(count_of "$OUT" '{\"isLoginRetriesEnabled\":true}')" "0"
+
+# A setting update that maker-checker parks answers 200: only the read-back shows it.
+OUT=$(run_6a2 STAFF_LOGIN_MAX_ATTEMPTS=5 PARK_CONFIG=1 2>&1)
+is "parked setting: reported from the read-back" "$(count_of "$OUT" '^FAILURE max-login-retry-attempts reads back as false/5 after being set to 5')" "1"
+is "parked setting: no account is swept"         "$(count_of "$OUT" '{\"isLoginRetriesEnabled\":true}')" "0"
+
+# A build before innbucks-cell-8: no lockout to exempt from, or to switch on.
+OUT=$(run_6a2 STAFF_LOGIN_MAX_ATTEMPTS=5 STAFF_PASSWORD_HISTORY_COUNT=5 NO_LOCKOUT=1 2>&1)
+is "old build: accounts are exempted from expiry only" \
+   "$(writes "$OUT" | grep -c '^WRITE user [0-9]* {"passwordNeverExpires":true}$')" "3"
+is "old build: the lockout key fails, the other setting applies" \
+   "$(count_of "$OUT" '^FAILURE max-login-retry-attempts cannot be read on this build') $(count_of "$OUT" '^WRITE config password-reuse-check-history-count ')" "1 1"
+
+# The sign-in check: a password Fineract wants renewed stops every payment.
+OUT=$(run_6a2 'SIGNIN_WRITE=403 {"authenticated":true,"shouldRenewPassword":true}' 2>&1)
+is "renewal demanded: fails the run, naming the account" \
+   "$(count_of "$OUT" '^FAILURE innbucks-mw-write: Fineract demands a password change')" "1"
+OUT=$(run_6a2 'SIGNIN_READ=401 {}' 2>&1)
+is "a 401 only warns (the password given to this run may be stale)" \
+   "$(count_of "$OUT" '^FAILURE ') $(count_of "$OUT" 'WARN: innbucks-mw-read: Fineract refused the password given to this run')" "0 1"
+OUT=$(run_6a2 'SIGNIN_READ=200 {"authenticated":true,"base64EncodedAuthenticationKey":"c2VjcmV0"}' 2>&1)
+is "the sign-in answer, which echoes the credentials, is never printed" "$(count_of "$OUT" 'c2VjcmV0')" "0"
+is "nor is either password" "$(count_of "$OUT" 'read-secret\|write-secret')" "0"
+
+# The setting this step does NOT manage, and warns about.
+OUT=$(run_6a2 FIRST_LOGIN_ON=1 2>&1)
+is "first-login reset on: warned, never written" \
+   "$(count_of "$OUT" 'WARN: force-password-reset-on-first-login is ON') $(count_of "$OUT" '^WRITE config ')" "1 0"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]

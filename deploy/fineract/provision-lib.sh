@@ -373,3 +373,167 @@ seeded_demo_user_ids() {
     '.[]? | select((.username? // "") as $u | any($names[]; . == $u)) | .id' \
     <<<"${1-}" 2>/dev/null || true
 }
+
+# ─── Staff password policy (step 6a2) ────────────────────────────────────────
+#
+# Fineract can lock an account after repeated wrong passwords, expire passwords
+# and refuse the reuse of recent ones. All three are OFF on a new tenant, and a
+# cell file switches them on (the three keys in staff_policy_settings).
+#
+# Two of them can take the middleware down with them, which is why part of the
+# step is code and not policy:
+#   * LOCKOUT is counted per account and needs no sign-in to trigger: anyone who
+#     can reach Fineract and knows a username locks that account by sending
+#     wrong passwords. On innbucks-mw-read / -write that stops every payment; on
+#     the provisioning admin it leaves nobody able to unlock anyone.
+#   * EXPIRY refuses every API call of an account whose password is older than
+#     the limit, until a person changes it. A service account has no person.
+# So the script's own three accounts (script_accounts) are exempted from both
+# on EVERY run, before any setting is switched on, whatever the cell file says.
+
+# staff_policy_settings — the settings a cell file may switch on, one per line:
+#   CELL_VARIABLE <TAB> fineract configuration <TAB> min <TAB> max <TAB> meaning
+# The bounds refuse a typo (900 attempts, a 1-day password), not a policy: PCI
+# DSS allows at most 10 attempts, and fewer than 3 locks people out on a slip.
+staff_policy_settings() {
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    STAFF_LOGIN_MAX_ATTEMPTS     max-login-retry-attempts           3  10  'wrong passwords before an account locks' \
+    STAFF_PASSWORD_MAX_AGE_DAYS  force-password-reset-days          30 365 'days before a password must be changed' \
+    STAFF_PASSWORD_HISTORY_COUNT password-reuse-check-history-count 1  24  'previous passwords that cannot be reused'
+}
+
+# parse_policy_number VALUE MIN MAX — prints 0 (unset, empty or 0: the script
+# leaves the setting as the console has it) or VALUE when it is a whole number
+# from MIN to MAX. Anything else RETURNS 1 and prints nothing, and the caller
+# must refuse it: '5 ', '05', 'five' and 900 are typos, and guessing either way
+# is wrong. Read as unset, a control the bank asked for is silently missing;
+# read as a number, the cell gets a limit nobody chose.
+parse_policy_number() {
+  local value="${1-}" min="${2:-1}" max="${3:-1}"
+  case "$value" in
+    ''|0) printf '0'; return 0 ;;
+  esac
+  [[ "$value" =~ ^[1-9][0-9]{0,5}$ ]] || return 1
+  (( value >= min && value <= max )) || return 1
+  printf '%s' "$value"
+}
+
+# script_accounts ADMIN_USER — the accounts provision-cell.sh itself depends on,
+# one per line: the middleware's two AppUsers and the admin it signs in as.
+# Step 6a2 sets "password never expires" and switches login retries OFF on
+# exactly these, on every run.
+script_accounts() {
+  printf '%s\n' "$MW_READ_ROLE" "$MW_WRITE_ROLE"
+  [[ -n "${1-}" ]] && printf '%s\n' "$1"
+  return 0
+}
+
+# lockout_exempt_users ADMIN_USER EXTRA — every username the lockout sweep must
+# skip, one per line: script_accounts, Fineract's own 'system' user (it cannot
+# sign in, and Fineract refuses the flag on it), and EXTRA, a '|'-separated list
+# from the cell file for the bank's own integration accounts.
+lockout_exempt_users() {
+  script_accounts "${1-}"
+  printf 'system\n'
+  split_list '|' "${2-}"
+  return 0
+}
+
+# is_exempt_user NAME EXEMPT — succeeds when NAME is in EXEMPT (newline-separated).
+# Exact match on the whole name, never a substring: 'innbucks-mw-reader' is some
+# other account. Case-insensitive, because the two mistakes are not equal:
+# skipping a staff account that differs only in case leaves one account without
+# lockout, while sweeping the middleware's account under another spelling can
+# stop payments. A predicate: call it as a condition, never bare under set -e.
+is_exempt_user() {
+  local name="${1-}" exempt="${2-}"
+  [[ -n "$name" && -n "$exempt" ]] || return 1
+  grep -qixF -- "$name" <<<"$exempt"
+}
+
+# user_id_by_name USERS_JSON NAME — the id of the user whose username is exactly
+# NAME in a GET /v1/users listing; nothing when absent or unreadable. Always
+# succeeds.
+user_id_by_name() {
+  jq -r --arg u "${2-}" 'first(.[]? | select(.username? == $u) | .id) // empty' <<<"${1-}" 2>/dev/null || true
+}
+
+# user_never_expires USERS_JSON NAME — prints true when the listing shows NAME
+# with passwordNeverExpires true, false otherwise (absent, unreadable or off).
+# This is the read-back for the expiry exemption: the PUT's 200 alone proves
+# nothing, because a maker-checker-parked command also answers 200.
+user_never_expires() {
+  local v
+  v=$(jq -r --arg u "${2-}" 'first(.[]? | select(.username? == $u) | .passwordNeverExpires) // false' <<<"${1-}" 2>/dev/null) || v=false
+  [[ "$v" == true ]] && printf 'true' || printf 'false'
+}
+
+# lockout_sweep_targets USERS_JSON EXEMPT — "id<TAB>username" for every listed
+# user NOT in EXEMPT: the accounts step 6a2 switches login retries on for.
+# Always succeeds; an unreadable listing yields nothing.
+lockout_sweep_targets() {
+  local id name
+  while IFS=$'\t' read -r id name; do
+    [[ -n "$id" && -n "$name" ]] || continue
+    is_exempt_user "$name" "${2-}" && continue
+    printf '%s\t%s\n' "$id" "$name"
+  done < <(jq -r '.[]? | select(.id? != null and (.username? // "") != "") | "\(.id)\t\(.username)"' <<<"${1-}" 2>/dev/null || true)
+  return 0
+}
+
+# update_result RESPONSE — reads Fineract's answer to a PUT that returned 2xx.
+# Prints one word:
+#   parked     no resourceId: maker-checker rolled the change back and queued it
+#              for a checker. NOTHING changed.
+#   changed    applied, and it changed something (a non-empty "changes").
+#   unchanged  applied, and the value was already as asked.
+# Fineract's user API never returns isLoginRetriesEnabled, so for that flag this
+# is the only evidence there is: 'changed' also tells what it was before.
+update_result() {
+  local resp="${1-}"
+  if [[ -z "$(jq -r '.resourceId // empty' <<<"$resp" 2>/dev/null || true)" ]]; then
+    printf 'parked'
+  elif [[ "$(jq -r '(.changes // {}) | length' <<<"$resp" 2>/dev/null || printf 0)" != 0 ]]; then
+    printf 'changed'
+  else
+    printf 'unchanged'
+  fi
+  return 0
+}
+
+# config_state JSON — "enabled<TAB>value" from GET /v1/configurations/name/{name}
+# (e.g. "true<TAB>5"); "unknown" when it cannot be read. Always succeeds.
+config_state() {
+  local out
+  out=$(jq -r 'if type == "object" and has("enabled") then "\(.enabled)\t\(.value // 0)" else "unknown" end' <<<"${1-}" 2>/dev/null) || out=unknown
+  printf '%s' "${out:-unknown}"
+  return 0
+}
+
+# classify_signin STATUS BODY — reads the answer to POST /v1/authentication for
+# one of the middleware's AppUsers. Prints one word:
+#   ok        200 and authenticated: the account signs in and its password is
+#             current.
+#   renew     Fineract wants the password changed (403 carrying
+#             shouldRenewPassword, or error.msg.password.outdated): it refuses
+#             EVERY other call from this account until a person changes it.
+#   refused   401: a wrong password, or a locked account (Fineract answers both
+#             the same on purpose).
+#   unproven  anything else (no answer, 404 where the endpoint is off, 5xx).
+# The 200 body carries the credentials back in base64: never print the body.
+classify_signin() {
+  local status="${1:-000}" body="${2-}"
+  case "$status" in
+    200) if [[ "$(jq -r '.authenticated // false' <<<"$body" 2>/dev/null || true)" == true ]]; then printf 'ok'; else printf 'unproven'; fi ;;
+    401) printf 'refused' ;;
+    400|403)
+      if grep -qF -- 'error.msg.password.outdated' <<<"$body" \
+         || [[ "$(jq -r '.shouldRenewPassword // false' <<<"$body" 2>/dev/null || true)" == true ]]; then
+        printf 'renew'
+      else
+        printf 'unproven'
+      fi ;;
+    *) printf 'unproven' ;;
+  esac
+  return 0
+}
