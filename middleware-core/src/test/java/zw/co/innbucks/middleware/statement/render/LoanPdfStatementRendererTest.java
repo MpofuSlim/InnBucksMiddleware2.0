@@ -1,7 +1,7 @@
 package zw.co.innbucks.middleware.statement.render;
 
-import com.lowagie.text.pdf.PdfReader;
-import com.lowagie.text.pdf.parser.PdfTextExtractor;
+import org.openpdf.text.pdf.PdfReader;
+import org.openpdf.text.pdf.parser.PdfTextExtractor;
 import org.junit.jupiter.api.Test;
 import zw.co.innbucks.middleware.corebanking.value.LoanEntryKind;
 import zw.co.innbucks.middleware.corebanking.value.OperatorLoanView;
