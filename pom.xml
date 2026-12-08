@@ -5,7 +5,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.1</version>
+        <version>4.2.0</version>
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>zw.co.innbucks</groupId>
@@ -33,41 +33,17 @@
              ubuntu-26.04 runners refuses ("Minimum supported API version is 1.40"),
              so every integration test failed to start. -->
         <testcontainers.version>1.21.4</testcontainers.version>
-        <!-- Tomcat: Spring Boot 4.1.1's BOM manages 11.0.24, which carries three
-             CRITICAL auth/access-control bypasses — CVE-2026-65182 (security
-             constraint bypass), CVE-2026-65905 (DIGEST replay) and CVE-2026-68525
-             (FORM authentication bypass). 11.0.25 is the fix line.
-
-             THIS OVERRIDE MUST BE >= THE BOM'S VALUE. It sat at 11.0.22 while
-             the BOM moved 11.0.21 to 11.0.24 underneath it, so a pin written to
-             RAISE the version was silently LOWERING it — the Release Trivy gate
-             is what caught it, three CRITICALs later. The enforcer rule in
-             <build> now fails the build on exactly that (measured against this
-             property), so a repeat is a red `validate`, not a shipped CVE.
-
-             On every Spring Boot bump, read the BOM's own value and either raise
-             this to match or delete the override outright once the BOM is at or
-             past the fix line. Note help:evaluate is NO USE here — it reports the
-             effective value, i.e. this override. Read the parent directly:
-               V=4.1.1; curl -s "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/$V/spring-boot-dependencies-$V.pom" | grep tomcat.version -->
-        <tomcat.version>11.0.25</tomcat.version>
-        <!-- Jackson: Spring Boot 4.1.1's BOM manages 3.1.5 (tools.jackson, the
-             app's JSON) and 2.21.5 (com.fasterxml, the springdoc/swagger
-             transitive), which carry five HIGH denial-of-service CVEs between
-             them — CVE-2026-89407 (regex backtracking) and CVE-2026-89425
-             (unbounded StringBuilder) in jackson-core, CVE-2026-68497 (unbounded
-             numeric parsing), CVE-2026-91776 (TypeDeserializerBase cache growth)
-             and CVE-2026-91777 (quadratic forward references) in
-             jackson-databind. 3.1.7 and 2.21.7 are the fix lines. Overriding the
-             two BOM properties moves each family as one aligned set — never pin
-             core/databind alone, which would split a family.
-
-             Same rule as tomcat.version above: these MUST be >= the BOM's own
-             values. On every Spring Boot bump, read the BOM and raise these or
-             delete them once the BOM is at or past the fix lines:
-               V=4.1.1; curl -s "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/$V/spring-boot-dependencies-$V.pom" | grep jackson -->
-        <jackson-bom.version>3.1.7</jackson-bom.version>
-        <jackson-2-bom.version>2.21.7</jackson-2-bom.version>
+        <!-- Tomcat and Jackson overrides REMOVED (were tomcat 11.0.25, Jackson
+             3.1.7 / 2.21.7). They raised the Boot 4.1.1 BOM past three CRITICAL
+             Tomcat CVEs (CVE-2026-65182, -65905, -68525) and five HIGH Jackson
+             DoS CVEs (CVE-2026-89407, -89425, -68497, -91776, -91777). Spring
+             Boot 4.2.0's BOM manages tomcat 11.0.27, Jackson 3.1.8 and 2.21.8,
+             all at or past those fix lines, so the pins had become the silent
+             downgrade the enforcer rule below exists to catch (it did: 3.1.7
+             against the 3.1.8 that spring-boot-jackson 4.2.0 asks for). Before
+             adding an override back, read the BOM itself, and delete the
+             override again once the BOM passes it:
+               V=4.2.0; curl -s "https://repo1.maven.org/maven2/org/springframework/boot/spring-boot-dependencies/$V/spring-boot-dependencies-$V.pom" | grep -E "tomcat.version|jackson" -->
         <!-- Postgres JDBC override REMOVED (was 42.7.12). It existed for
              CVE-2026-42198 (HIGH, client-side DoS via a malicious SCRAM-SHA-256
              response), fixed in 42.7.11; Spring Boot 4.1.1's BOM now manages
