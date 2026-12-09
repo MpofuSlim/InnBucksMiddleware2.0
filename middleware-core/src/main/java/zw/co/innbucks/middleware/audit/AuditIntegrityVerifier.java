@@ -4,7 +4,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Instant;
@@ -64,7 +63,7 @@ public class AuditIntegrityVerifier {
                 .register(meterRegistry);
     }
 
-    @Scheduled(cron = "${innbucks.audit.verify-cron:0 45 3 * * *}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void verifyChain() {
         long lastId = 0;
         long rows = 0;

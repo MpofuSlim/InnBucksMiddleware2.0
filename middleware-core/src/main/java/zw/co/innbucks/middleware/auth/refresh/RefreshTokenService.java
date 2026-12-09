@@ -3,7 +3,6 @@ package zw.co.innbucks.middleware.auth.refresh;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -270,7 +269,7 @@ public class RefreshTokenService {
      * one pod runs each tick. The deferred idempotency_record +
      * otp_challenge pruners (per CLAUDE.md) belong on the same schedule.
      */
-    @Scheduled(cron = "${innbucks.auth.refresh-token-prune-cron:0 30 3 * * *}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void pruneExpiredRefreshTokens() {
         Instant cutoff = clock.instant().minus(FORENSIC_RETENTION_DAYS, ChronoUnit.DAYS);
         int deleted = jdbcTemplate.update(PRUNE_SQL, Timestamp.from(cutoff));

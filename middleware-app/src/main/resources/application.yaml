@@ -164,6 +164,17 @@ innbucks:
     # operator-password-oracle defence — see ConsoleStatementRateLimiter).
     # A busy branch behind one NAT shares a bucket; raise deliberately.
     console-requests-per-minute: ${STATEMENT_CONSOLE_REQUESTS_PER_MINUTE:30}
+  # More than one copy of the middleware per cell (a rolling restart with no
+  # gap, or a second host). shared-state: postgres keeps the rate-limit
+  # buckets and the credential-spray detector in the database, so every copy
+  # enforces one limit and sees all the traffic, and limits survive a restart;
+  # memory keeps them per container (correct only for ONE copy). Scheduled
+  # jobs take a database lock either way (job_lock). node-name labels this
+  # copy in job_lock (default: the host name).
+  cluster:
+    shared-state: ${CLUSTER_SHARED_STATE:postgres}
+    node-name: ${CLUSTER_NODE_NAME:}
+    prune-interval: ${CLUSTER_PRUNE_INTERVAL:PT10M}
   ledger:
     # How often the reconciler sweeps (fixed-delay). Stale PENDING rows are
     # parked as UNKNOWN after stale-pending-threshold; parked/in-flight rows

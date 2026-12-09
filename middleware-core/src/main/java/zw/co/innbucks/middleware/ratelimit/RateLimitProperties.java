@@ -12,12 +12,12 @@ import java.time.Duration;
  * per-MSISDN OTP-request limit is enforced inside {@code OtpService} (SMS-flood
  * control); the per-CUSTOMER ones (recipient lookup, step-up SMS, payment
  * requests) in their services. All are REQUEST budgets — never a source for
- * the per-tier payment limits, which come from the ledger because a bucket
- * forgets everything on restart. Buckets live in-memory (Caffeine), so the limits are <b>per
- * instance</b> — correct for the single-container-per-country deployment. If
- * this service is ever run with more than one replica, move to a shared store
- * (a Bucket4j Postgres/Redis {@code ProxyManager}) or the effective limit
- * multiplies by the replica count.
+ * the per-tier payment limits, which come from the ledger: a bucket is a
+ * budget, not a record. Buckets live in a {@link RateLimitStore}: the cell's
+ * database by default, so every copy of the middleware enforces one limit and a
+ * restart refills nothing; with {@code innbucks.cluster.shared-state=memory}
+ * they are per container, and the effective limit multiplies by the number of
+ * copies.
  */
 @ConfigurationProperties(prefix = "innbucks.rate-limit")
 public record RateLimitProperties(
