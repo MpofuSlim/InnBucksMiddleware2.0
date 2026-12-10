@@ -65,6 +65,7 @@ class CredentialSprayIntegrationTest {
                 .apply(springSecurity())
                 .build();
         jdbcTemplate.update("TRUNCATE refresh_token, audit_event, customer CASCADE");
+        jdbcTemplate.update("TRUNCATE auth_spray_window, auth_spray_subject, auth_spray_block");
     }
 
     private ResultActions attempt(String msisdn, String sourceIp) throws Exception {

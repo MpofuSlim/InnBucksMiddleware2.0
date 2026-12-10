@@ -1,15 +1,16 @@
 package zw.co.innbucks.middleware.anomaly;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 import zw.co.innbucks.middleware.audit.AuditAction;
@@ -21,12 +22,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.HexFormat;
 import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Catches the brute-force shape that every other control in this service is
@@ -56,6 +57,15 @@ import java.util.concurrent.ConcurrentHashMap;
  * cover — it simply keeps a heap dump from yielding a tidy list of which
  * customers an attacker was working through.
  *
+ * <p>Its state lives in a {@link SprayStore}: the cell's database by default,
+ * so every copy of the middleware counts ALL the traffic and a block holds on
+ * every copy. A failure is recorded inline, so the block is in place before
+ * the source's next request; but one reported from inside a transaction (an
+ * OTP check) is recorded off the request thread instead (bounded queue,
+ * dropped and counted when full), so recording never joins, slows or breaks
+ * the caller's transaction. With {@code innbucks.cluster.shared-state=memory}
+ * it is per copy and always inline, as before.
+ *
  * <p>Watch {@code innbucks.auth.failures} for the rate (Prometheus alerts on
  * the spike; see {@code deploy/prometheus/auth-anomaly-alerts.yml}) and
  * {@code innbucks.auth.spray.detected} for confirmed sprays.
@@ -71,35 +81,65 @@ public class AuthAnomalyDetector {
     private final MeterRegistry meterRegistry;
     private final Clock clock;
 
-    /** source address -> the accounts it has failed against this window. */
-    private final Cache<String, SourceWindow> sources;
+    private final SprayStore store;
 
-    /** source address -> instant the block lifts. */
-    private final Cache<String, Instant> blocked;
+    /** Records failures reported inside a transaction when the store is the database; null when it is memory. */
+    private final ThreadPoolExecutor recorder;
+    private final Counter recordsDropped;
 
+    /** State in this container's memory, recorded inline: for tests that build the detector by hand. */
     public AuthAnomalyDetector(AuthAnomalyProperties properties,
                                ClientIpResolver clientIpResolver,
                                AuditService auditService,
                                MeterRegistry meterRegistry,
                                Clock clock) {
+        this(properties, clientIpResolver, auditService, meterRegistry, clock, new MemorySprayStore(properties));
+    }
+
+    @Autowired
+    public AuthAnomalyDetector(AuthAnomalyProperties properties,
+                               ClientIpResolver clientIpResolver,
+                               AuditService auditService,
+                               MeterRegistry meterRegistry,
+                               Clock clock,
+                               SprayStore store) {
         this.properties = properties;
         this.clientIpResolver = clientIpResolver;
         this.auditService = auditService;
         this.meterRegistry = meterRegistry;
         this.clock = clock;
-        this.sources = Caffeine.newBuilder()
-                // Two windows of slack so a source that goes quiet is forgotten
-                // rather than accumulating across unrelated bursts.
-                .expireAfterAccess(properties.window().multipliedBy(2))
-                .maximumSize(Math.max(1, properties.maxTrackedSources()))
-                .build();
-        this.blocked = Caffeine.newBuilder()
-                .expireAfterWrite(properties.blockDuration())
-                .maximumSize(Math.max(1, properties.maxTrackedSources()))
-                .build();
-        Gauge.builder("innbucks.auth.spray.blocked_sources", blocked, Cache::estimatedSize)
+        this.store = store;
+        this.recorder = store.recordsOffThread() ? recorder() : null;
+        this.recordsDropped = Counter.builder("innbucks.auth.spray.records_dropped")
+                .description("Failed sign-ins the spray detector could not record because its queue was full")
+                .register(meterRegistry);
+        Gauge.builder("innbucks.auth.spray.blocked_sources", this, AuthAnomalyDetector::blockedSources)
                 .description("Source addresses currently blocked from the auth endpoints for credential spraying")
                 .register(meterRegistry);
+    }
+
+    private static ThreadPoolExecutor recorder() {
+        return new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(10_000),
+                runnable -> {
+                    Thread thread = new Thread(runnable, "spray-recorder");
+                    thread.setDaemon(true);
+                    return thread;
+                }, new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    @PreDestroy
+    void stop() {
+        if (recorder != null) {
+            recorder.shutdown();
+        }
+    }
+
+    private double blockedSources() {
+        try {
+            return store.blockedSources(clock.instant());
+        } catch (RuntimeException ex) {
+            return Double.NaN;
+        }
     }
 
     @PostConstruct
@@ -136,7 +176,13 @@ public class AuthAnomalyDetector {
             if (request == null) {
                 return;
             }
-            track(clientIpResolver.resolve(request), kind, hash(subject));
+            String source = clientIpResolver.resolve(request);
+            String subjectHash = hash(subject);
+            if (recorder != null && TransactionSynchronizationManager.isActualTransactionActive()) {
+                recordOffThread(source, kind, subjectHash);
+            } else {
+                track(source, kind, subjectHash);
+            }
         } catch (RuntimeException ex) {
             // Fail open: watching sign-ins must never be able to stop them.
             log.warn("Credential-spray detection skipped for a {} failure: {}", kind, ex.toString());
@@ -158,56 +204,33 @@ public class AuthAnomalyDetector {
 
     /** Seconds until the block lifts, or 0 when the source is not blocked. */
     public long remainingBlockSeconds(String clientIp) {
-        Instant until = blocked.getIfPresent(clientIp);
-        if (until == null) {
-            return 0L;
+        return store.remainingBlockSeconds(clientIp, clock.instant());
+    }
+
+    private void recordOffThread(String source, AuthFailureKind kind, String subjectHash) {
+        try {
+            recorder.execute(() -> {
+                try {
+                    track(source, kind, subjectHash);
+                } catch (RuntimeException ex) {
+                    log.warn("Credential-spray detection skipped for a {} failure: {}", kind, ex.toString());
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            recordsDropped.increment();
         }
-        long seconds = Duration.between(clock.instant(), until).getSeconds();
-        if (seconds <= 0) {
-            blocked.invalidate(clientIp);
-            return 0L;
-        }
-        return seconds;
     }
 
     private void track(String source, AuthFailureKind kind, String subjectHash) {
-        Instant now = clock.instant();
-        SourceWindow window = sources.get(source, key -> new SourceWindow(now));
-        int distinct;
-        boolean crossedAlert = false;
-        boolean crossedBlock = false;
-
-        // Per-source lock: contention is confined to a single attacking address,
-        // and honest traffic never contends at all.
-        synchronized (window) {
-            if (Duration.between(window.windowStart, now).compareTo(properties.window()) > 0) {
-                window.reset(now);
-            }
-            if (window.subjects.size() < properties.maxSubjectsPerSource()) {
-                window.subjects.add(subjectHash);
-            }
-            distinct = window.subjects.size();
-
-            if (!window.alerted && distinct >= properties.distinctSubjectsAlert()) {
-                window.alerted = true;
-                crossedAlert = true;
-            }
-            if (properties.blockEnabled() && !window.blocked
-                    && distinct >= properties.distinctSubjectsBlock()) {
-                window.blocked = true;
-                crossedBlock = true;
-                blocked.put(source, now.plus(properties.blockDuration()));
-            }
+        SprayStore.Tracked tracked = store.track(source, subjectHash, clock.instant());
+        // Fire ONCE per source per window. Auditing every failure would
+        // serialise the whole attack on audit_chain_head's row lock — and take
+        // legitimate money movements down with it.
+        if (tracked.crossedAlert()) {
+            onDetected(source, kind, tracked.distinct(), false);
         }
-
-        // Fire ONCE per source per window, outside the lock. Auditing every
-        // failure would serialise the whole attack on audit_chain_head's row
-        // lock — and take legitimate money movements down with it.
-        if (crossedAlert) {
-            onDetected(source, kind, distinct, false);
-        }
-        if (crossedBlock) {
-            onDetected(source, kind, distinct, true);
+        if (tracked.crossedBlock()) {
+            onDetected(source, kind, tracked.distinct(), true);
         }
     }
 
@@ -265,26 +288,6 @@ public class AuthAnomalyDetector {
             return HexFormat.of().formatHex(truncated);
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 unavailable", impossible);
-        }
-    }
-
-    /** One source's tumbling window. Guarded by its own monitor. */
-    private static final class SourceWindow {
-
-        private final Set<String> subjects = ConcurrentHashMap.newKeySet();
-        private Instant windowStart;
-        private boolean alerted;
-        private boolean blocked;
-
-        private SourceWindow(Instant windowStart) {
-            this.windowStart = windowStart;
-        }
-
-        private void reset(Instant now) {
-            subjects.clear();
-            windowStart = now;
-            alerted = false;
-            blocked = false;
         }
     }
 }

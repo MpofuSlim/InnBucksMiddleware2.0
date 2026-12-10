@@ -1355,6 +1355,51 @@ is set — login before that is supposed to fail.
   Postgres volume from backup. Which is the reminder to
   **back up `innbucks-fineract-pgdata` before every upgrade.**
 
+### Two copies: a deploy with no gap, or a second host
+
+Both halves of the cell can run as two copies. Nothing in the code needs
+changing; what changes is the compose file and nginx.
+
+**The middleware.** Every scheduled job takes a lock in `job_lock`, and the
+rate limits and spray detection live in the database
+(`CLUSTER_SHARED_STATE=postgres`, the default). Do not run two copies with
+`memory`: every limit doubles and a spray block holds on one copy only.
+
+1. Add a second service in the box's `docker-compose.override.yml`: the same
+   image, env and networks as `middleware`, `container_name:
+   innbucks-middleware-b`, and its ports on loopback only, 8091 for the API
+   and 9091 for management. Set `CLUSTER_NODE_NAME` on each copy (a and b),
+   so `job_lock.locked_by` says which copy ran a job.
+2. Point nginx at both, in place of the single `proxy_pass`:
+   ```nginx
+   upstream innbucks_middleware {
+       server 127.0.0.1:8090 max_fails=1 fail_timeout=10s;
+       server 127.0.0.1:8091 max_fails=1 fail_timeout=10s;
+   }
+   # in location /middleware/:
+   proxy_pass http://innbucks_middleware/;
+   proxy_next_upstream error timeout http_502 http_503;
+   proxy_next_upstream_tries 2;
+   ```
+   `proxy_next_upstream` retries only a request the copy never answered,
+   which is safe for payments: every movement carries its `Idempotency-Key`.
+   Never add `non_idempotent` to it.
+3. Deploy one copy at a time: recreate `middleware`, wait until
+   `/actuator/health` on 9090 says UP, then recreate `middleware-b`.
+4. Fineract's core-event web hook still names one container
+   (`innbucks-middleware`). While that copy is down, hook deliveries fail and
+   Fineract's retry job (phase 14) sends them again when it is back.
+
+**Fineract.** A second instance (`fineract-b`) uses the same image and
+database, with `FINERACT_NODE_ID=2` and `FINERACT_MODE_BATCH_MANAGER_ENABLED=false`
+so it runs no scheduled jobs. Every job row is node 1's (`job.node_id`)
+except the dirty-jobs sweep (`JOB_EXEC`, node 0), which re-runs only its own
+node's failed jobs. Its caches expire within a minute (a staff member's two-factor
+token within 30 seconds), so a change made through one instance reaches the
+other within that. The middleware reaches Fineract by one base URL, so
+balancing the two needs an upstream in front of them, like the middleware's
+above.
+
 ## Security invariants for this stack
 
 - No public 8443, ever — loopback publish + the shared docker network only.

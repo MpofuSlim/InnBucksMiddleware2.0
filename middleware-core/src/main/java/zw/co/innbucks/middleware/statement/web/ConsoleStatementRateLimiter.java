@@ -1,10 +1,10 @@
 package zw.co.innbucks.middleware.statement.web;
 
-import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.LoadingCache;
-import io.github.bucket4j.Bandwidth;
-import io.github.bucket4j.Bucket;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
+import zw.co.innbucks.middleware.ratelimit.MemoryRateLimitStore;
+import zw.co.innbucks.middleware.ratelimit.RateLimitProperties.Limit;
+import zw.co.innbucks.middleware.ratelimit.RateLimitStore;
 import zw.co.innbucks.middleware.statement.StatementProperties;
 
 import java.time.Duration;
@@ -20,32 +20,32 @@ import java.time.Duration;
  * per-ADDRESS regardless, because a per-operator budget would let a spray
  * widen itself by rotating usernames.
  *
- * <p>In-memory and per-instance like every other limiter here (single
- * replica per cell); Caffeine-bounded so a spray of forged source addresses
- * costs memory only up to the cap. Deliberately NOT wired into
- * {@code RateLimitProperties}' fixed bucket set — this endpoint is not an
- * auth endpoint and its budget has no reason to move with theirs.
+ * <p>Its buckets live in the same {@link RateLimitStore} as every other limit
+ * (the cell's database by default, shared by every copy of the middleware),
+ * under keys of their own. Deliberately NOT wired into
+ * {@code RateLimitProperties}' fixed bucket set or its master switch — this
+ * endpoint is not an auth endpoint and its budget has no reason to move with
+ * theirs.
  */
 @Component
 public class ConsoleStatementRateLimiter {
 
-    private final LoadingCache<String, Bucket> buckets;
+    private final RateLimitStore store;
+    private final Limit limit;
 
+    @Autowired
+    public ConsoleStatementRateLimiter(StatementProperties properties, RateLimitStore store) {
+        this.store = store;
+        this.limit = new Limit(properties.consoleRequestsPerMinute(), Duration.ofMinutes(1));
+    }
+
+    /** In-memory buckets, for tests that build the controller by hand. */
     public ConsoleStatementRateLimiter(StatementProperties properties) {
-        int perMinute = properties.consoleRequestsPerMinute();
-        this.buckets = Caffeine.newBuilder()
-                .maximumSize(10_000)
-                .expireAfterAccess(Duration.ofMinutes(10))
-                .build(source -> Bucket.builder()
-                        .addLimit(Bandwidth.builder()
-                                .capacity(perMinute)
-                                .refillGreedy(perMinute, Duration.ofMinutes(1))
-                                .build())
-                        .build());
+        this(properties, new MemoryRateLimitStore());
     }
 
     /** True if this source may proceed; false = answer 429. */
     public boolean tryConsume(String source) {
-        return buckets.get(source).tryConsume(1);
+        return store.tryConsume("console-statement:" + source, limit).allowed();
     }
 }

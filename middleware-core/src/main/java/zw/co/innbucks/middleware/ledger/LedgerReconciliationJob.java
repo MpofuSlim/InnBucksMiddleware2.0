@@ -4,7 +4,6 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import zw.co.innbucks.middleware.corebanking.CoreBankingPort;
 import zw.co.innbucks.middleware.corebanking.value.AccountRef;
@@ -76,7 +75,7 @@ public class LedgerReconciliationJob {
                 .register(meterRegistry);
     }
 
-    @Scheduled(fixedDelayString = "${innbucks.ledger.reconcile-interval:PT1M}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void sweep() {
         Instant now = clock.instant();
         parkStalePending(now);

@@ -5,7 +5,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
@@ -184,7 +183,7 @@ public class IdempotencyService {
      * 03:35 server-time; single-replica deploy assumption holds (one per
      * country) — wrap with ShedLock if ever scaled horizontally within a market.
      */
-    @Scheduled(cron = "${innbucks.idempotency.prune-cron:0 35 3 * * *}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void pruneExpiredIdempotencyRecords() {
         int deleted = jdbcTemplate.update(PRUNE_SQL, Timestamp.from(clock.instant()));
         log.info("Pruned {} expired idempotency_record row(s)", deleted);

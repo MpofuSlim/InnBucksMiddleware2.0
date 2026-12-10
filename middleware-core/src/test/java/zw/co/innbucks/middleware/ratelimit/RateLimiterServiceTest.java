@@ -138,15 +138,20 @@ class RateLimiterServiceTest {
 
     @Test
     void springBuildsIt_throughThePublicConstructor() {
-        // Two constructors (the second takes a test clock): without @Autowired
-        // on one, Spring looks for a no-arg one and the application never starts.
+        // Three constructors (by hand, with a test clock, and the store Spring
+        // passes): without @Autowired on one, Spring looks for a no-arg one and
+        // the application never starts. The store it passes is the one used.
+        RateLimitStore store = new MemoryRateLimitStore();
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
             context.registerBean(RateLimitProperties.class, () -> props(true, new Limit(1, Duration.ofMinutes(1))));
+            context.registerBean(RateLimitStore.class, () -> store);
             context.register(RateLimiterService.class);
             context.refresh();
 
             assertThat(context.getBean(RateLimiterService.class).tryConsume("k", new Limit(1, Duration.ofMinutes(1)))
                     .allowed()).isTrue();
+            assertThat(store.tryConsume("k", new Limit(1, Duration.ofMinutes(1))).allowed())
+                    .as("the token came out of the store Spring passed").isFalse();
         }
     }
 

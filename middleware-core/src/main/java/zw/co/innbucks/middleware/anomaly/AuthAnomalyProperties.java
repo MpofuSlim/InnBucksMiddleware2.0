@@ -18,10 +18,11 @@ import java.time.Duration;
  * inside fifteen minutes. That asymmetry is what makes automatic blocking safe
  * enough to enable by default.
  *
- * <p>In-memory and therefore <b>per instance</b>, exactly like the rate-limit
- * buckets. Correct for the single-container-per-cell deployment; a second
- * replica halves the effective sensitivity (each sees only its own share of the
- * traffic) and would need a shared store.
+ * <p>The windows and blocks live in a {@link SprayStore}, like the rate-limit
+ * buckets: the cell's database by default, so every copy of the middleware
+ * counts all the traffic and a block holds on every copy. With
+ * {@code innbucks.cluster.shared-state=memory} they are per container, and a
+ * second copy halves the effective sensitivity.
  */
 @ConfigurationProperties(prefix = "innbucks.security.anomaly")
 public record AuthAnomalyProperties(

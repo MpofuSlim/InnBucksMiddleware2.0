@@ -3,7 +3,6 @@ package zw.co.innbucks.middleware.otp;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import zw.co.innbucks.middleware.anomaly.AuthAnomalyDetector;
@@ -226,7 +225,7 @@ public class OtpService {
      * trail lives in audit_event, not here. Active (pre-expiry) challenges are
      * never touched. Uses idx_otp_expires_at (V7). Runs at 03:40 server-time.
      */
-    @Scheduled(cron = "${innbucks.otp.prune-cron:0 40 3 * * *}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void pruneExpiredOtpChallenges() {
         int deleted = jdbcTemplate.update(PRUNE_SQL, Timestamp.from(clock.instant()));
         log.info("Pruned {} expired otp_challenge row(s)", deleted);

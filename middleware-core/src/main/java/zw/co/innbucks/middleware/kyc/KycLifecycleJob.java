@@ -2,7 +2,6 @@ package zw.co.innbucks.middleware.kyc;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -81,7 +80,7 @@ public class KycLifecycleJob {
         this.meters = meters;
     }
 
-    @Scheduled(cron = "${innbucks.kyc.lifecycle-cron:0 25 3 * * *}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void run() {
         int expired = expireLapsed();
         int purged = purgeRejectedRounds();

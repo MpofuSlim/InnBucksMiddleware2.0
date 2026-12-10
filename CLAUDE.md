@@ -792,8 +792,13 @@ reason to copy the rule rather than fork it.
   record: `@Schema` descriptions + examples. Public endpoints carry
   `@SecurityRequirements({})`.
 * Containers pin `-Duser.timezone=UTC` in the Dockerfile ENTRYPOINT.
-* Single-replica per cell assumption (in-memory rate limits, unlocked
-  `@Scheduled` jobs) — wrap with ShedLock before ever scaling horizontally.
+* **More than one copy per cell is safe (slice 13).** Every scheduled job runs
+  under a database lock (`job_lock`), and the rate limits and the spray
+  detector live in the database by default (`CLUSTER_SHARED_STATE=postgres`).
+  `memory` brings back the per-container state, correct only for ONE copy.
+  What stays per copy on purpose: the KYC upload/decode semaphores and the
+  refresh block-check slots (they bound THIS container's memory and threads),
+  and the customer-name cache (a staleness budget, see Caching policy).
 * **The deposit switch is per environment, and so is the core's lock.**
   Staging's `.env` carries `TRANSACTIONS_DEPOSIT_ENABLED=true` AND its
   `deploy/fineract/.env` carries `MIDDLEWARE_CUSTOMER_DEPOSITS=1`; production's
@@ -1712,10 +1717,10 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
      is why the switch is off by default and the core holds a second lock
      (Security invariants, "unfunded cash-in"). Staging, which opens both, is
      the one place the limits can be walked around this way.
-   - **Never compute a limit from the in-memory `RateLimiterService`**: buckets
-     forget everything on restart and are per replica. The ledger is the only
-     source of usage, which is also why these limits stay correct if the cell
-     ever runs two replicas.
+   - **Never compute a limit from `RateLimiterService`**: a bucket is a
+     request budget, not a record (and in memory mode it forgets everything on
+     restart and is per copy). The ledger is the only source of usage, which
+     is also why these limits stay correct however many copies run.
    - **Errors and the screen.** 422 `limit_exceeded` (`LimitExceededProblem`):
      `limit` (`per_payment|daily|monthly|daily_count`), `limitMinor` +
      `remainingMinor` (money) or `limitCount` + `remainingCount`, `resetsAt`
@@ -1957,13 +1962,12 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
      `RateLimiterService` now keeps an idle key for its own window or an hour,
      whichever is longer: the old flat one-hour idle eviction recreated the
      bucket full, i.e. 5 per quiet hour (and silently shortened any window an
-     operator raised past an hour through the env). It stays a SOFT bound:
-     every restart resets it, and past the limiter's one shared size cap
-     (100,000 keys, ~45 MB at ~475 B a key, measured) Caffeine evicts by
-     frequency, so a daily bucket spent quietly can be dropped and come back
-     full. A cache of its own for long windows was weighed and not taken —
-     up to another 45 MB on the replica that moves money, for a budget whose
-     overrun now costs rows, not reviewer flags (see `duplicate_count`).
+     operator raised past an hour through the env). With the buckets in the
+     database (the default since slice 13) it is exact and survives restarts.
+     In memory mode it stays a SOFT bound: every restart resets it, and past
+     the limiter's one shared size cap (100,000 keys, ~45 MB at ~475 B a key,
+     measured) Caffeine evicts by frequency, so a daily bucket spent quietly
+     can be dropped and come back full.
    - **Lifecycle** (`KycLifecycleJob`, daily): drafts and reopened rounds past
      `draft-ttl` (14 d) expire and lose their unsubmitted files; REJECTED rounds'
      files go after `rejected-file-retention` (30 d — a placeholder, compliance's
@@ -2071,8 +2075,60 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
    evidence row and the seal refusing it with the FK dropped) and
    `KycSwitchedOffIntegrationTest`.
 
+13. **More than one copy per cell — DONE.** The state that kept a cell to one
+   copy of the middleware moved to the database (V4), so a rolling restart or a
+   second host is a deploy decision, not a code change.
+   - **Scheduled jobs: one copy at a time** (`cluster/JobLock`, table
+     `job_lock`; no new dependency). A job runs on the copy that moves its
+     `lock_until` forward, which it can only do once that time has passed.
+     `atMost` frees a copy that died mid-run; `atLeast` holds a short nightly
+     run for five minutes so a copy whose clock fires a little later does not
+     run the same night's job again; the ledger sweep is held only while it
+     runs. All times are the DATABASE's, so the copies' clocks never have to
+     agree. Every trigger now lives in `cluster/ScheduledJobs` (same cron and
+     interval properties as before), which calls the jobs through their Spring
+     proxies so their transactions still apply; the jobs themselves are plain
+     methods tests call directly. **A new scheduled job goes there, under a
+     lock, never as a bare `@Scheduled` on its service.** A lock that cannot be
+     taken skips the tick (logged); a job's own failure still reaches the
+     scheduler, and its lock is released either way.
+   - **Rate limits: one bucket per key for the whole cell**
+     (`PostgresRateLimitStore`, table `rate_limit_bucket`). One upsert decides:
+     the row is created full less the token, or refilled for the time since
+     it was last touched and a token taken only if one is there; the row lock
+     serialises copies on the same key, so a limit is exact (24 racing callers
+     on a bucket of 5: exactly 5). Inside a caller's transaction (an OTP
+     request) the spend commits or rolls back with it, so a code that failed
+     to send costs no allowance. A database error is the caller's error, never
+     read as "allowed". Rows are pruned once their bucket would be full again.
+     `MemoryRateLimitStore` is the old Caffeine code, unchanged. The console
+     statement throttle now uses the same store, still outside the
+     `rate-limit.enabled` switch.
+   - **Credential spray: all the traffic, one block** (`PostgresSprayStore`,
+     tables `auth_spray_window` / `_subject` / `_block`). One short transaction
+     per failure, starting with an upsert of the source's window row, so
+     copies take turns per source; the alert and the block each fire ONCE per
+     window, from whichever copy's compare-and-set flips the flag (12 racing
+     copies: one alert, one block). A failure is recorded inline, so the block
+     is in place before the source's next request; one reported from inside a
+     transaction (an OTP check) is recorded off the request thread instead
+     (bounded queue, `innbucks.auth.spray.records_dropped` when full), so the
+     detector never joins or breaks the caller's transaction. The block check
+     is one indexed read on the auth path and still fails open.
+   - **Switch:** `innbucks.cluster.shared-state` (`CLUSTER_SHARED_STATE`),
+     `postgres` by default; `memory` is the old per-container behaviour and
+     logs a WARN at boot. `CLUSTER_NODE_NAME` labels a copy in `job_lock`.
+   - **What it does to a one-copy cell:** limits now survive a restart, every
+     limited call is one indexed upsert, and the KYC daily create budget is
+     exact. Nothing a client sees changes.
+   Contract pinned by `SharedStateIntegrationTest` (real Postgres: the lock
+   across copies, held-at-least, a dead copy's lock, a failing job; shared
+   buckets, refill, the race, pruning and long keys; shared spray windows,
+   once-only alerts and blocks, a new window, the race) and the updated
+   `RateLimiterServiceTest` and `CredentialSprayIntegrationTest`.
+
 Next (in order):
-13. **Veengu adapter** behind the same port (`V-Tenant`/`V-Access-Token`
+14. **Veengu adapter** behind the same port (`V-Tenant`/`V-Access-Token`
    headers, consent-then-execute saga, REVERSAL capability).
    **ON HOLD until the full Veengu API spec is in hand (owner's call,
    2026-07-30)** — do NOT start it from the older specs pinned in
@@ -2141,7 +2197,7 @@ dropped like its files (compliance); per-customer namespacing of inbound Idempot
 (HMAC(customerUuid ‖ key)) before propagation; the payment-limit VALUES
 (slice 11 ships the mechanism dormant, pending compliance) and moving the
 step-up thresholds into the same policy file; **offsite/automated** backup scheduling (the scripts are manual and write to the
-box — copying them off is still an operator step); ShedLock;
+box — copying them off is still an operator step);
 PENDING_VERIFICATION expiry job; drop `IdempotencyFingerprinter`'s legacy
 (unprefixed SHA-256) match once a full idempotency TTL has passed since the
 keyed fingerprint deployed on every cell.

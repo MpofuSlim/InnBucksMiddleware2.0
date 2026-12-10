@@ -4,7 +4,6 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.sql.Timestamp;
@@ -85,7 +84,7 @@ public class ConsumedVerificationTokenStore {
     // DELETE sweeps firing on the same tick on a single-replica cell contend
     // for the same pool and I/O for no reason. The nightly jobs are spaced at
     // 03:30 / 03:35 / 03:37 / 03:40 / 03:45 so each finishes before the next.
-    @Scheduled(cron = "${innbucks.auth.consumed-verification-token-prune-cron:0 37 3 * * *}")
+    // Scheduled by cluster.ScheduledJobs, under a lock so one copy in the cell runs it.
     public void pruneExpired() {
         Instant cutoff = clock.instant();
         int deleted = jdbcTemplate.update(PRUNE_SQL, Timestamp.from(cutoff));
