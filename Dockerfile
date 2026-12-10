@@ -56,6 +56,10 @@ FROM eclipse-temurin:21-jre-alpine AS runtime
 #   CVE-2026-111497 (HIGH) — brotli-libs out-of-bounds write in the Brotli
 #     decoder; fixed in 1.2.1-r0. The alpine 3.24.3 base ships 1.2.0-r1, and
 #     Trivy's 3.24 advisory data names 1.2.1-r0 as the in-branch fix.
+#   CVE-2026-119373, CVE-2026-119374, CVE-2026-119379 (HIGH) — sqlite-libs
+#     heap overflow, corrupted FTS5 data and crafted session changesets; fixed
+#     in 3.54.1-r0. The 3.24.4 base ships 3.53.4-r0 (gpg needs it), and
+#     `apk policy sqlite-libs` shows 3.54.1-r0 in v3.24/main.
 #
 # BUMP THE DATE BELOW WHENEVER TRIVY REPORTS A FIXED-IN-BRANCH CVE. That is not
 # bookkeeping — it is the fix. 2026-09-02: the Release gate failed on libexpat
@@ -64,7 +68,7 @@ FROM eclipse-temurin:21-jre-alpine AS runtime
 # the blanket upgrade never re-ran against the refreshed index. The base image
 # had not changed, so nothing else busted the cache. Same shape as the failure
 # this ARG was introduced for.
-ARG ALPINE_SECURITY_REFRESH=2026-10-26-brotli-cve-2026-111497
+ARG ALPINE_SECURITY_REFRESH=2026-12-10-sqlite-cve-2026-119373
 RUN echo "Security refresh: $ALPINE_SECURITY_REFRESH" \
  && apk update \
  && apk --no-cache upgrade \
@@ -72,6 +76,7 @@ RUN echo "Security refresh: $ALPINE_SECURITY_REFRESH" \
  && apk info -e 'libcrypto3>=3.5.7-r0' \
  && apk info -e 'openssl>=3.5.7-r0' \
  && apk info -e 'brotli-libs>=1.2.1-r0' \
+ && apk info -e 'sqlite-libs>=3.54.1-r0' \
  && apk --no-cache add wget \
  && addgroup -S app && adduser -S -G app app
 WORKDIR /app
