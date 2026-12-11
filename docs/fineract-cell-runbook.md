@@ -555,6 +555,42 @@ the password given to the run.
 - A 401 only warns: the password given to this run is wrong. If the
   middleware's own `.env` holds the same value, it cannot sign in either.
 
+### Staff two-factor sign-in (switching it on)
+
+Fineract's two-factor sign-in is a boot setting,
+`FINERACT_SECURITY_2FA_ENABLED=true` in `deploy/fineract/.env`, and it is off
+on every cell today. With it on, Fineract refuses every API call by a user
+who cannot bypass it unless the call carries that user's two-factor access
+token (`Fineract-Platform-TFA-Token`). So, in this order:
+
+1. **Re-provision the cell** with a `provision-cell.sh` that carries
+   `SERVICE_PERMS`. Step 5 then gives both middleware roles
+   `BYPASS_TWOFACTOR`: the two AppUsers are service accounts with nobody to
+   type a code, and without it every registration, payment and read the
+   middleware makes is refused the moment two-factor goes on. Check it
+   landed: `GET /v1/roles/{id}/permissions` on `innbucks-mw-read` and
+   `innbucks-mw-write` shows `BYPASS_TWOFACTOR` selected on both.
+2. **Deploy a middleware image** whose console statement endpoints forward
+   the operator's token (`ConsoleStatementController`, the
+   `Fineract-Platform-TFA-Token` header). An older image sends the operator's
+   Basic credential alone, and every console statement then reads as
+   `404 account_not_accessible`.
+3. **Give Fineract a way to send the codes** (its SMS or email delivery for
+   two-factor) and test it with one staff account.
+4. **The console** must ask for the code after the password and send the
+   token on every call, to Fineract and to the middleware's console
+   statement endpoints. Without that screen, switching two-factor on signs
+   every member of staff out.
+5. Set `FINERACT_SECURITY_2FA_ENABLED=true` and recreate the Fineract
+   container. Two copies of Fineract need the same value.
+
+`BYPASS_TWOFACTOR` is a "special" permission: it grants nothing but skipping
+the code, and Fineract never lets it be maker-checkered. Never grant it to a
+person's role. What stands in for a second factor on the two AppUsers is their
+generated password (about 122 bits), which lives only in the middleware's
+`.env`; keep them on an address allow-list as well once the fork's allow-list
+is switched on.
+
 ### Lost the AppUser passwords (break-glass)
 
 Fineract has no way to read a password back, and `provision-cell.sh`

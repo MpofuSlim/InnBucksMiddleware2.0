@@ -14,6 +14,8 @@
 #      permission code exists on this build — never ALL_FUNCTIONS. The write
 #      role gets DEPOSIT_SAVINGSACCOUNT only on a box that opts in, and has it
 #      REVOKED everywhere else                        MIDDLEWARE_CUSTOMER_DEPOSITS
+#      Both roles also hold BYPASS_TWOFACTOR (SERVICE_PERMS): service accounts
+#      have nobody to type a code once staff two-factor sign-in is switched on
 #   6. create the two AppUsers the middleware rides     innbucks-mw-read / -write
 #   6a. remove Fineract's seeded demo super user (interopUser: ALL_FUNCTIONS,
 #       a seeded password nobody manages). Not configurable, runs every time
@@ -146,7 +148,8 @@ log()  { printf '>> %s\n' "$*" >&2; }
 fail() { printf 'FATAL: %s\n' "$*" >&2; exit 1; }
 
 # The middleware's role names and permission codes (MW_READ_ROLE / MW_WRITE_ROLE,
-# READ_PERMS / WRITE_PERMS, with the notes on the non-obvious codes), plus the
+# READ_PERMS / WRITE_PERMS / SERVICE_PERMS, with the notes on the non-obvious
+# codes), plus the
 # parsing and set arithmetic for steps 5, 6b, 6e and 6f. Kept in a lib so
 # provision-selftest.sh can cover them without a cell — mc_violations in
 # particular is the one function here whose false negative costs money.
@@ -168,6 +171,7 @@ fi
 MW_DEPOSITS=$(parse_deposit_opt_in "${MIDDLEWARE_CUSTOMER_DEPOSITS-}") || fail \
   "MIDDLEWARE_CUSTOMER_DEPOSITS='${MIDDLEWARE_CUSTOMER_DEPOSITS-}' is neither 1 (opt in) nor 0/unset (off).
        Only the literal 1 opts in; anything else is refused rather than guessed."
+mapfile -t READ_GRANTS   < <(mw_read_grants)
 mapfile -t WRITE_GRANTS  < <(mw_write_grants "$MW_DEPOSITS")
 mapfile -t WRITE_REVOKES < <(write_role_revokes "$MW_DEPOSITS")
 if [[ "$MW_DEPOSITS" == 1 ]]; then
@@ -529,7 +533,7 @@ seed_code_values "Main Business Line" "$CLIENT_BUSINESS_LINES" \
 
 log "5/7 ensuring least-privilege roles ..."
 AVAILABLE=$(api GET "/v1/permissions" | jq -r '.[].code')
-for p in "${READ_PERMS[@]}" "${WRITE_PERMS[@]}"; do
+for p in "${READ_PERMS[@]}" "${WRITE_PERMS[@]}" "${SERVICE_PERMS[@]}"; do
   if ! grep -qx "$p" <<<"$AVAILABLE"; then
     # Show what this build DOES offer for the same entity — a missing code is
     # nearly always a near-miss on the entity's real name.
@@ -562,7 +566,7 @@ ensure_role() { # NAME DESCRIPTION PERMS...
   printf '%s' "$id"
 }
 
-READ_ROLE_ID=$(ensure_role "$MW_READ_ROLE"  "InnBucks middleware read-only"  "${READ_PERMS[@]}")
+READ_ROLE_ID=$(ensure_role "$MW_READ_ROLE"  "InnBucks middleware read-only"  "${READ_GRANTS[@]}")
 WRITE_ROLE_ID=$(ensure_role "$MW_WRITE_ROLE" "InnBucks middleware commands" "${WRITE_GRANTS[@]}")
 
 # The deposit lock's revoke. Withholding the grant only covers a NEW role: PUT

@@ -35,6 +35,20 @@ WRITE_PERMS=(CREATE_CLIENT ACTIVATE_CLIENT CREATE_SAVINGSACCOUNT APPROVE_SAVINGS
              ACTIVATE_SAVINGSACCOUNT DEPOSIT_SAVINGSACCOUNT WITHDRAWAL_SAVINGSACCOUNT
              CREATE_ACCOUNTTRANSFER)
 
+# SERVICE_PERMS — codes BOTH roles hold because the two AppUsers are service
+# accounts, not people. Granted through mw_read_grants / mw_write_grants.
+#   * BYPASS_TWOFACTOR. With staff two-factor sign-in switched on
+#     (FINERACT_SECURITY_2FA_ENABLED=true), Fineract's TwoFactorAuthenticationFilter
+#     withholds the TWOFACTOR_AUTHENTICATED authority from every call by a user
+#     without this code that carries no two-factor token, and every API path
+#     requires that authority. Nobody can type a code for a service account, so
+#     without it the switch would stop every registration, payment and read the
+#     middleware makes, at once. It is a 'special' permission: it grants nothing
+#     but skipping the code, and Fineract never lets it be maker-checkered.
+#     These accounts' passwords are generated (~122 bits) and live only in the
+#     middleware's .env, which is what stands in for the second factor.
+SERVICE_PERMS=(BYPASS_TWOFACTOR)
+
 # is_middleware_role NAME — succeeds when NAME is one of the middleware's own
 # roles (whitespace-trimmed, case-insensitive), fails otherwise.
 #
@@ -257,12 +271,18 @@ write_role_grants() {
   return 0
 }
 
+# mw_read_grants — what step 5 GRANTS the middleware's read role: READ_PERMS,
+# then SERVICE_PERMS.
+mw_read_grants() {
+  printf '%s\n' "${READ_PERMS[@]}" "${SERVICE_PERMS[@]}"
+}
+
 # mw_write_grants OPT_IN — what step 5 GRANTS the middleware's write role:
-# WRITE_PERMS through write_role_grants. provision-cell.sh takes the list from
-# here and nowhere else, so the selftest covers what the script actually grants,
-# not a copy of it.
+# WRITE_PERMS through write_role_grants, then SERVICE_PERMS. provision-cell.sh
+# takes both lists from here and nowhere else, so the selftest covers what the
+# script actually grants, not a copy of it.
 mw_write_grants() {
-  write_role_grants "${1:-0}" "${WRITE_PERMS[@]}"
+  write_role_grants "${1:-0}" "${WRITE_PERMS[@]}" "${SERVICE_PERMS[@]}"
 }
 
 # mw_protected_codes OPT_IN — what step 6e keeps off the maker-checker task

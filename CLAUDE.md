@@ -268,7 +268,12 @@ Build: `./mvnw verify` at the root. Run locally:
   boot on equality, in every environment.
 * **Outbound (middleware → Fineract)**: HTTP Basic with TWO least-privilege
   AppUsers (`innbucks-mw-read` / `innbucks-mw-write`), per-command Fineract
-  permissions, never `ALL_FUNCTIONS`. `Fineract-Platform-TenantId` pinned per
+  permissions, never `ALL_FUNCTIONS`. Both roles also hold `BYPASS_TWOFACTOR`
+  (`SERVICE_PERMS` in `provision-lib.sh`; owner's approval 2026-12-11), because
+  with staff two-factor sign-in switched on Fineract refuses every call by a
+  user without it that carries no token, and a service account has nobody to
+  type a code. Never grant it to a person's role. Runbook "Staff two-factor
+  sign-in" is the switch-on order. `Fineract-Platform-TenantId` pinned per
   cell. The customer JWT NEVER reaches Fineract. Fineract's self-service API
   is DEAD upstream (FINERACT-2480 removed it as insecure) — do not resurrect.
 * **Identity tokens: a third party learns WHO the customer is, never holds
@@ -1476,6 +1481,14 @@ one re-provision with nothing new in `deploy/fineract/.env` (exit 0, 6f
      on every run.
    - CORS exposes `Content-Disposition` (else cross-origin JS reads the
      statement filename as null).
+   - **The console's two-factor token rides the operator's calls.** With staff
+     two-factor sign-in on, Fineract refuses an operator call without a valid
+     `Fineract-Platform-TFA-Token`, so the console statement endpoints accept
+     that header and `OperatorCredential.secondFactor` carries it to every
+     call made AS the operator (never one made as our AppUsers). Its form is
+     checked first (`wellFormedSecondFactor`: token characters only, at most
+     512) and a malformed one is `401 operator_unauthorized` before anything
+     is forwarded. CORS allows the header.
    Contract pinned by `FineractOperatorGatewayContractTest` (incl.
    `verify(0, …ourBasic…)`), the operator cases in `StatementServiceTest`,
    `TransactionHistoryQueryTest`, the core-id case in
