@@ -116,6 +116,38 @@ class ConsoleStatementAuthSplitTest {
         verify(operatorPort).authorizeAndDescribeAccount(any(), eq("17"));
     }
 
+    @Test
+    void theConsolesTwoFactorTokenReachesTheOperatorCall() throws Exception {
+        when(operatorPort.authorizeAndDescribeAccount(any(), eq("17")))
+                .thenThrow(new CoreOperatorAuthException(CoreProvider.FINERACT,
+                        "Fineract rejected the operator credential", null));
+        org.mockito.ArgumentCaptor<zw.co.innbucks.middleware.corebanking.value.OperatorCredential> seen =
+                org.mockito.ArgumentCaptor.forClass(zw.co.innbucks.middleware.corebanking.value.OperatorCredential.class);
+
+        mvc.perform(get("/console/savings-accounts/{id}/statement", "17")
+                        .param("from", "2026-08-01").param("to", "2026-08-31")
+                        .header(HttpHeaders.AUTHORIZATION, OPERATOR_BASIC)
+                        .header("Fineract-Platform-TFA-Token", "7f3K9qLm2Xv8Rt1Z"))
+                .andExpect(status().isUnauthorized());
+
+        verify(operatorPort).authorizeAndDescribeAccount(seen.capture(), eq("17"));
+        org.assertj.core.api.Assertions.assertThat(seen.getValue().authorizationHeader()).isEqualTo(OPERATOR_BASIC);
+        org.assertj.core.api.Assertions.assertThat(seen.getValue().secondFactor()).isEqualTo("7f3K9qLm2Xv8Rt1Z");
+    }
+
+    @Test
+    void aMalformedTwoFactorTokenIs401BeforeAnythingIsForwarded() throws Exception {
+        mvc.perform(get("/console/loans/{id}/statement", "9")
+                        .header(HttpHeaders.AUTHORIZATION, OPERATOR_BASIC)
+                        .header("Fineract-Platform-TFA-Token", "abc def"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .andExpect(jsonPath("$.errorCode").value("operator_unauthorized"))
+                .andExpect(jsonPath("$.detail").value(not(containsString("abc def"))));
+
+        verifyNoInteractions(operatorPort, corePort);
+    }
+
     private static org.springframework.test.web.servlet.RequestBuilder statement() {
         return get("/console/savings-accounts/{id}/statement", "17")
                 .param("from", "2026-08-01").param("to", "2026-08-31")

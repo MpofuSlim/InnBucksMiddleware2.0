@@ -238,10 +238,23 @@ printf 'mw_write_grants / mw_protected_codes (what provision-cell.sh actually us
 # cover what a cell is really given, not a copy of it.
 is "this file's copy of the write codes is the lib's" \
    "$(printf '%s\n' "${WRITE_PERMS[@]}")" "$(printf '%s\n' "${MW_WRITE[@]}")"
-is "OFF grants every write code but the deposit permission" \
-   "$(mw_write_grants 0)" "$(write_role_grants 0 "${MW_WRITE[@]}")"
-is "ON grants every write code" \
-   "$(mw_write_grants 1)" "$(printf '%s\n' "${WRITE_PERMS[@]}")"
+is "OFF grants every write code but the deposit permission, then the service codes" \
+   "$(mw_write_grants 0)" "$(write_role_grants 0 "${MW_WRITE[@]}"; printf 'BYPASS_TWOFACTOR')"
+is "the service codes are exactly the two-factor exemption" \
+   "$(printf '%s\n' "${SERVICE_PERMS[@]}")" "BYPASS_TWOFACTOR"
+is "the read role gets its read codes, then the service codes" \
+   "$(mw_read_grants)" "$(printf 'READ_CLIENT\nREAD_SAVINGSACCOUNT\nREAD_ACCOUNTTRANSFER\nBYPASS_TWOFACTOR')"
+# Staff two-factor sign-in refuses every call by a user without the exemption,
+# so BOTH service accounts must hold it whatever the deposit opt-in says:
+# missing on either role, switching two-factor on stops the app.
+is "opt-in 0: the write role holds the two-factor exemption" \
+   "$(mw_write_grants 0 | grep -cxF BYPASS_TWOFACTOR)" "1"
+is "opt-in 1: the write role holds the two-factor exemption" \
+   "$(mw_write_grants 1 | grep -cxF BYPASS_TWOFACTOR)" "1"
+is "the read role holds the two-factor exemption" \
+   "$(mw_read_grants | grep -cxF BYPASS_TWOFACTOR)" "1"
+is "ON grants every write code, then the service codes" \
+   "$(mw_write_grants 1)" "$(printf '%s\n' "${WRITE_PERMS[@]}" "${SERVICE_PERMS[@]}")"
 is "unset opt-in grants as OFF" "$(mw_write_grants)" "$(mw_write_grants 0)"
 is "OFF protects the read codes, then the grants" \
    "$(mw_protected_codes 0)" "$(printf '%s\n' "${READ_PERMS[@]}"; mw_write_grants 0)"
@@ -487,6 +500,14 @@ is "the write role is ensured with the opt-in-filtered grants" \
    "$(grep -F 'ensure_role "$MW_WRITE_ROLE"' "$CELL" | grep -cF '"${WRITE_GRANTS[@]}"')" "1"
 is "no role is ever ensured with the unfiltered WRITE_PERMS" \
    "$(grep -F 'ensure_role ' "$CELL" | grep -cF 'WRITE_PERMS')" "0"
+is "the read role is ensured with mw_read_grants (the service codes included)" \
+   "$(grep -F 'ensure_role "$MW_READ_ROLE"' "$CELL" | grep -cF '"${READ_GRANTS[@]}"')" "1"
+is "no role is ever ensured with the bare READ_PERMS" \
+   "$(grep -F 'ensure_role ' "$CELL" | grep -cF 'READ_PERMS')" "0"
+is "the read grants come from mw_read_grants" \
+   "$(count_lines 'mapfile -t READ_GRANTS   < <(mw_read_grants)')" "1"
+is "step 5 checks the service codes exist on the build" \
+   "$(count_lines 'for p in "${READ_PERMS[@]}" "${WRITE_PERMS[@]}" "${SERVICE_PERMS[@]}"; do')" "1"
 is "the grants come from mw_write_grants" \
    "$(count_lines 'mapfile -t WRITE_GRANTS  < <(mw_write_grants "$MW_DEPOSITS")')" "1"
 is "step 5 revokes from the write role" \

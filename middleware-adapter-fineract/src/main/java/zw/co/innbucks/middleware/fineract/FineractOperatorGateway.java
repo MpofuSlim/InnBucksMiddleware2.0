@@ -66,6 +66,9 @@ import java.util.Locale;
 @Slf4j
 public class FineractOperatorGateway implements CoreOperatorPort {
 
+    /** Fineract's header for a staff user's two-factor access token. */
+    static final String TWO_FACTOR_HEADER = "Fineract-Platform-TFA-Token";
+
     /**
      * Pure accrual bookkeeping is excluded from the loan statement at the
      * wire: a daily-accruing loan has hundreds of these rows, none of which
@@ -166,7 +169,7 @@ public class FineractOperatorGateway implements CoreOperatorPort {
                         }
                         return uriBuilder.build(loanId);
                     })
-                    .header(HttpHeaders.AUTHORIZATION, credential.authorizationHeader())
+                    .headers(headers -> asOperator(headers, credential))
                     .retrieve()
                     .body(LoanTransactionsPage.class);
         } catch (RestClientResponseException e) {
@@ -182,12 +185,28 @@ public class FineractOperatorGateway implements CoreOperatorPort {
         return new LoanTransactionPage(entries, body.totalElements());
     }
 
+    /**
+     * The operator's own headers on a call: their Basic credential, and their
+     * two-factor access token when the console sent one. With staff two-factor
+     * sign-in switched on, Fineract refuses every call by a user who cannot
+     * bypass it unless the call carries a valid token
+     * (TwoFactorAuthenticationFilter), so without forwarding it every console
+     * statement would read as "not accessible". Our own AppUsers never carry
+     * one: they hold BYPASS_TWOFACTOR instead.
+     */
+    static void asOperator(HttpHeaders headers, OperatorCredential credential) {
+        headers.set(HttpHeaders.AUTHORIZATION, credential.authorizationHeader());
+        if (credential.secondFactor() != null) {
+            headers.set(TWO_FACTOR_HEADER, credential.secondFactor());
+        }
+    }
+
     private <T> T readAsOperator(OperatorCredential credential, String pathTemplate, String id,
                                  Class<T> type, String what) {
         try {
             return operatorClient.get()
                     .uri(pathTemplate, id)
-                    .header(HttpHeaders.AUTHORIZATION, credential.authorizationHeader())
+                    .headers(headers -> asOperator(headers, credential))
                     .retrieve()
                     .body(type);
         } catch (RestClientResponseException e) {
@@ -205,7 +224,7 @@ public class FineractOperatorGateway implements CoreOperatorPort {
         try {
             ClientView client = operatorClient.get()
                     .uri("/v1/clients/{id}", clientId)
-                    .header(HttpHeaders.AUTHORIZATION, credential.authorizationHeader())
+                    .headers(headers -> asOperator(headers, credential))
                     .retrieve()
                     .body(ClientView.class);
             return client == null ? null : blankToNull(client.mobileNo());

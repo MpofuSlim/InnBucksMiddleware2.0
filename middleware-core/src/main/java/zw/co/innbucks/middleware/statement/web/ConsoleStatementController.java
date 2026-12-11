@@ -69,6 +69,9 @@ import java.time.LocalDate;
         + "send the same Authorization header the console already sends to Fineract itself.")
 public class ConsoleStatementController {
 
+    /** Fineract's header for a staff user's two-factor access token, sent by the console. */
+    static final String TWO_FACTOR_HEADER = "Fineract-Platform-TFA-Token";
+
     private final StatementService statementService;
     private final LoanStatementService loanStatementService;
     private final ConsoleStatementRateLimiter rateLimiter;
@@ -130,6 +133,10 @@ public class ConsoleStatementController {
     public ResponseEntity<?> statement(
             HttpServletRequest request,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @Parameter(description = "The operator's Fineract two-factor access token, when staff two-factor "
+                    + "sign-in is on: the same value the console sends to Fineract. Forwarded on the operator's own "
+                    + "calls only, never stored or logged.")
+            @RequestHeader(value = TWO_FACTOR_HEADER, required = false) String secondFactor,
             @Parameter(description = "The Fineract savings account id (savings, fixed or recurring "
                     + "deposit), e.g. 17.", example = "17")
             @PathVariable String savingsAccountId,
@@ -141,13 +148,13 @@ public class ConsoleStatementController {
                     schema = @Schema(allowableValues = {"json", "pdf", "csv"}, defaultValue = "json"))
             @RequestParam(defaultValue = "json") String format) {
 
-        ResponseEntity<ProblemDetail> refused = throttleOrCredentialProblem(request, authorization);
+        ResponseEntity<ProblemDetail> refused = throttleOrCredentialProblem(request, authorization, secondFactor);
         if (refused != null) {
             return refused;
         }
         String rendering = StatementDownloads.rendering(format);
         StatementDocument document = statementService.statementForOperator(
-                new OperatorCredential(authorization), savingsAccountId, from, to);
+                new OperatorCredential(authorization, secondFactor), savingsAccountId, from, to);
         return StatementDownloads.respond(rendering, document);
     }
 
@@ -188,6 +195,10 @@ public class ConsoleStatementController {
     public ResponseEntity<?> loanStatement(
             HttpServletRequest request,
             @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @Parameter(description = "The operator's Fineract two-factor access token, when staff two-factor "
+                    + "sign-in is on: the same value the console sends to Fineract. Forwarded on the operator's own "
+                    + "calls only, never stored or logged.")
+            @RequestHeader(value = TWO_FACTOR_HEADER, required = false) String secondFactor,
             @Parameter(description = "The Fineract loan id, e.g. 9.", example = "9")
             @PathVariable String loanId,
             @Parameter(description = "Inclusive period start, ISO yyyy-MM-dd. Omit for the life of the loan.")
@@ -198,13 +209,13 @@ public class ConsoleStatementController {
                     schema = @Schema(allowableValues = {"json", "pdf", "csv"}, defaultValue = "json"))
             @RequestParam(defaultValue = "json") String format) {
 
-        ResponseEntity<ProblemDetail> refused = throttleOrCredentialProblem(request, authorization);
+        ResponseEntity<ProblemDetail> refused = throttleOrCredentialProblem(request, authorization, secondFactor);
         if (refused != null) {
             return refused;
         }
         String rendering = StatementDownloads.rendering(format);
         LoanStatementDocument document = loanStatementService.statementForOperator(
-                new OperatorCredential(authorization), loanId, from, to);
+                new OperatorCredential(authorization, secondFactor), loanId, from, to);
         return StatementDownloads.respondLoan(rendering, document);
     }
 
@@ -215,7 +226,8 @@ public class ConsoleStatementController {
      * — a spray does not get a second budget by switching to loans.
      */
     private ResponseEntity<ProblemDetail> throttleOrCredentialProblem(HttpServletRequest request,
-                                                                      String authorization) {
+                                                                      String authorization,
+                                                                      String secondFactor) {
         if (!rateLimiter.tryConsume(clientIpResolver.resolve(request))) {
             return problemWithRetry();
         }
@@ -223,6 +235,14 @@ public class ConsoleStatementController {
             return problem(HttpStatus.UNAUTHORIZED, "Operator credentials required",
                     "Send the Fineract Basic Authorization header the console already uses.",
                     "operator_credentials_required");
+        }
+        // Checked here, not left to the record's constructor: a malformed
+        // token is the caller's error (401), never a 500, and it must never
+        // reach a header we send.
+        if (!OperatorCredential.wellFormedSecondFactor(secondFactor)) {
+            return problem(HttpStatus.UNAUTHORIZED, "Operator credentials not accepted",
+                    "The two-factor token is not in the form Fineract issues. Sign in to the console again.",
+                    "operator_unauthorized");
         }
         return null;
     }

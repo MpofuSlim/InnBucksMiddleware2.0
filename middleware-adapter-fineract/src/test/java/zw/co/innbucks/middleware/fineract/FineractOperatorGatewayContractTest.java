@@ -147,6 +147,42 @@ class FineractOperatorGatewayContractTest {
     }
 
     /**
+     * With staff two-factor sign-in on, Fineract refuses an operator's call
+     * that carries no valid two-factor token, so the console's token must ride
+     * every call made as the operator, and never one made as our AppUser.
+     */
+    @Test
+    void forwardsTheOperatorsTwoFactorTokenOnEveryOperatorCall() {
+        stubJson("/v1/loans/9", 200, ACTIVE_LOAN);
+        stubJson("/v1/clients/42", 200, "{\"id\":42,\"displayName\":\"Shumba Traders\",\"mobileNo\":\"0771234567\"}");
+        stubJson("/v1/loans/9/transactions", 200, "{\"totalElements\":0,\"content\":[]}");
+        OperatorCredential withToken = new OperatorCredential(OPERATOR_BASIC, "7f3K9qLm2Xv8Rt1Z");
+
+        gateway.authorizeAndDescribeLoan(withToken, "9");
+        gateway.listLoanTransactions(withToken, "9", 0, 50);
+
+        for (String path : new String[] {"/v1/loans/9", "/v1/clients/42", "/v1/loans/9/transactions"}) {
+            wireMock.verify(getRequestedFor(urlPathEqualTo(path))
+                    .withHeader("Authorization", equalTo(OPERATOR_BASIC))
+                    .withHeader("Fineract-Platform-TFA-Token", equalTo("7f3K9qLm2Xv8Rt1Z")));
+            wireMock.verify(0, getRequestedFor(urlPathEqualTo(path)).withoutHeader("Fineract-Platform-TFA-Token"));
+        }
+    }
+
+    @Test
+    void sendsNoTwoFactorHeaderWhenTheConsoleSentNone() {
+        stubJson("/v1/loans/9", 200, ACTIVE_LOAN);
+        stubJson("/v1/clients/42", 200, "{\"id\":42,\"displayName\":\"Shumba Traders\"}");
+
+        gateway.authorizeAndDescribeLoan(operator(), "9");
+
+        wireMock.verify(0, getRequestedFor(urlPathEqualTo("/v1/loans/9")).withHeader("Fineract-Platform-TFA-Token",
+                com.github.tomakehurst.wiremock.client.WireMock.matching(".*")));
+        wireMock.verify(0, getRequestedFor(urlPathEqualTo("/v1/clients/42")).withHeader("Fineract-Platform-TFA-Token",
+                com.github.tomakehurst.wiremock.client.WireMock.matching(".*")));
+    }
+
+    /**
      * Fixed and recurring deposits live in the same {@code m_savings_account}
      * table and resolve through the same read — {@code retrieveOne} filters on
      * id alone, no {@code deposit_type_enum} clause — so the console's "no

@@ -31,7 +31,10 @@ public class CorsConfig {
                 "Content-Type",
                 "Accept",
                 "X-Request-Id",
-                "Idempotency-Key"
+                "Idempotency-Key",
+                // The console's Fineract two-factor token, forwarded on the
+                // operator's own calls by the console statement endpoints.
+                "Fineract-Platform-TFA-Token"
         ));
         // Content-Disposition must be exposed or cross-origin JS reads it as
         // null and the console cannot use the server-chosen statement filename.
