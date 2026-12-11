@@ -558,8 +558,10 @@ the password given to the run.
 ### Staff two-factor sign-in (switching it on)
 
 Fineract's two-factor sign-in is a boot setting,
-`FINERACT_SECURITY_2FA_ENABLED=true` in `deploy/fineract/.env`, and it is off
-on every cell today. With it on, Fineract refuses every API call by a user
+`FINERACT_SECURITY_2FA_ENABLED`, and it is off on every cell today. The cell
+compose declares it (default `false`); the Fineract service has no
+`env_file:`, so a value in `deploy/fineract/.env` reaches the container only
+through that declaration. With it on, Fineract refuses every API call by a user
 who cannot bypass it unless the call carries that user's two-factor access
 token (`Fineract-Platform-TFA-Token`). So, in this order:
 
@@ -581,8 +583,12 @@ token (`Fineract-Platform-TFA-Token`). So, in this order:
    token on every call, to Fineract and to the middleware's console
    statement endpoints. Without that screen, switching two-factor on signs
    every member of staff out.
-5. Set `FINERACT_SECURITY_2FA_ENABLED=true` and recreate the Fineract
-   container. Two copies of Fineract need the same value.
+5. Add `FINERACT_SECURITY_2FA_ENABLED=true` to `deploy/fineract/.env`, then
+   recreate the Fineract container
+   (`docker compose up -d --no-build --force-recreate fineract`) and check it
+   landed: `docker exec innbucks-fineract printenv FINERACT_SECURITY_2FA_ENABLED`
+   prints `true`. Two copies of Fineract need the same value. To switch it
+   off again, remove the line and recreate.
 
 `BYPASS_TWOFACTOR` is a "special" permission: it grants nothing but skipping
 the code, and Fineract never lets it be maker-checkered. Never grant it to a
@@ -590,6 +596,58 @@ person's role. What stands in for a second factor on the two AppUsers is their
 generated password (about 122 bits), which lives only in the middleware's
 `.env`; keep them on an address allow-list as well once the fork's allow-list
 is switched on.
+
+### Sealing Fineract's audit trail
+
+From `innbucks-cell-40` the fork seals its audit trail: every final command,
+access-log row and field change gets an HMAC seal chained to the one before it
+(job **Seal Audit Records**, every minute), and **Verify Audit Seals** (daily
+02:15, or `POST /v1/auditseals/verify`) reports any record changed or deleted
+in the database, a broken or cut chain, and a final record left unsealed.
+`GET /v1/auditseals` shows the state (`READ_AUDITSEAL`). The key is
+`FINERACT_AUDIT_SEAL_SECRET`; without it nothing is sealed.
+
+Switching it on, once per cell, on the box:
+
+```sh
+cd ~/InnBucksMiddleware2.0/deploy/fineract
+grep -q '^FINERACT_AUDIT_SEAL_SECRET=' .env \
+  || echo "FINERACT_AUDIT_SEAL_SECRET=$(openssl rand -base64 48 | tr -d '\n')" >> .env
+docker compose up -d --no-build --force-recreate fineract
+# the key's length only, never its value:
+docker exec innbucks-fineract sh -c 'printf %s "$FINERACT_AUDIT_SEAL_SECRET" | wc -c'
+```
+
+The length must be at least 32 (the line above makes 64). Within a few minutes
+`GET /v1/auditseals` shows `configured: true` and `sealedCount` rising; the
+first runs seal the existing history in batches.
+
+- **One key per cell, rotated deliberately.** To rotate, move the current
+  value to `FINERACT_AUDIT_SEAL_PREVIOUS_SECRETS` (comma separated, if there
+  are several), put a new one in `FINERACT_AUDIT_SEAL_SECRET`, and recreate
+  Fineract. New seals use the new key; the old ones are still checked in
+  full. A seal naming a key that is in neither variable is reported as
+  `UNKNOWN_KEY`, never skipped: the key id is a column like any other, so
+  skipping would let anyone who can write the database hide a change by
+  relabelling its seal. Rotating does not undo a leak: history sealed under a
+  leaked key is only as trustworthy as that key's custody was.
+- **The newest seals can be cut off by someone who can write the database**
+  (delete the last seals and move the head back): the chain, like the
+  middleware's own audit chain, has no anchor outside the database. Each
+  daily check logs the head (`head seal N chain <first 16 hex>`); kept off
+  the box, those lines show a later cut. Ship Fineract's log off the box.
+- **The seal is only as strong as the separation between who holds this key
+  and who can write Fineract's database.** Today both live on the same box,
+  and `backup-cell.sh` copies `deploy/fineract/.env` into every backup (the
+  same posture as the middleware's `AUDIT_HMAC_SECRET`). It still catches a
+  change made with database access alone (a DBA, a leaked DB password, a
+  restored or edited dump); moving the key to a secrets store the DBAs cannot
+  read is the step that makes it catch them too.
+- **Two copies of Fineract need the same key**, or each refuses the other's
+  seals as forged.
+- A failed check is an ERROR line in Fineract's log
+  (`Audit seals FAILED verification: …`) and a row in `m_audit_seal_check`.
+  It is never expected: read what it names before anything else.
 
 ### Lost the AppUser passwords (break-glass)
 

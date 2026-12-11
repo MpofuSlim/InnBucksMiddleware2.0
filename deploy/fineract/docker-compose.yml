@@ -186,6 +186,21 @@ services:
       # deposit AND a replayed Idempotency-Key before trusting the cell, and
       # turn it back on the day a loan product is added. (:81)
       FINERACT_JOB_LOAN_COB_ENABLED: "${FINERACT_JOB_LOAN_COB_ENABLED:-true}"
+      #
+      # Staff two-factor sign-in. OFF. Switch it on only in the order in the
+      # runbook ("Staff two-factor sign-in"): the middleware's two AppUsers
+      # need BYPASS_TWOFACTOR and the console needs its code screen first, or
+      # every member of staff and every middleware call is refused at once.
+      FINERACT_SECURITY_2FA_ENABLED: "${FINERACT_SECURITY_2FA_ENABLED:-false}"
+      #
+      # The key that seals the audit trail (fork job "Seal Audit Records",
+      # innbucks-cell-40 and later). At least 32 characters, generated per
+      # cell, set in deploy/fineract/.env only. Blank = nothing is sealed and
+      # Fineract logs a WARN at every boot. After a rotation the old secret
+      # goes in ..._PREVIOUS_SECRETS (comma separated) or every seal it made
+      # is reported as UNKNOWN_KEY. Runbook: "Sealing Fineract's audit trail".
+      FINERACT_AUDIT_SEAL_SECRET: "${FINERACT_AUDIT_SEAL_SECRET:-}"
+      FINERACT_AUDIT_SEAL_PREVIOUS_SECRETS: "${FINERACT_AUDIT_SEAL_PREVIOUS_SECRETS:-}"
 
       FINERACT_INSECURE_HTTP_CLIENT: "false"
       FINERACT_CONTENT_FILESYSTEM_ROOT_FOLDER: /fineract-content
