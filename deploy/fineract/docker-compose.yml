@@ -38,6 +38,12 @@ services:
     image: postgres:18.3
     container_name: innbucks-fineract-db
     restart: unless-stopped
+    # JIT off. Fineract's list queries are wide (hundreds of columns, twenty
+    # joins), so the planner's cost estimate passes JIT's thresholds and every
+    # call compiles the query to machine code: measured on staging, GET /loans
+    # spent 5.97 s of its 6 s in JIT and 3 ms running. JIT pays off only for
+    # long analytical scans, which a core banking database does not run.
+    command: ["postgres", "-c", "jit=off"]
     networks: [fineract-internal]
     environment:
       POSTGRES_USER: fineract
