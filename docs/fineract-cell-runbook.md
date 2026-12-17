@@ -129,6 +129,25 @@ docker compose logs -f fineract   # first boot runs all tenant migrations — mi
 8443 is loopback-only on the host. For the admin UI / provisioning from your
 laptop: `ssh -L 8443:127.0.0.1:8443 <box>`.
 
+### Postgres JIT is off
+
+The compose starts Fineract's Postgres with `jit=off`. Fineract's list
+queries are wide (hundreds of columns, about twenty joins), so the planner's
+cost estimate passes JIT's thresholds and Postgres compiles each call to
+machine code. On staging (2026-12-17), `GET /loans` took 6 s for 11 loans:
+5.97 s compiling, 3 ms running. JIT only pays off for long analytical scans,
+which this database does not run.
+
+A cell running the previous compose picks the setting up only when the
+container is recreated, which restarts Postgres. Fineract loses its database
+for a few seconds and reconnects by itself. Do it at a quiet time:
+
+```sh
+cd deploy/fineract
+docker compose up -d fineract-db        # recreates it with the new command
+docker exec innbucks-fineract-db psql -U fineract -d fineract_default -Atc 'show jit'   # off
+```
+
 ### Browser access (CORS)
 
 imari, the CBS portal, calls Fineract from the browser. Fineract's own CORS
